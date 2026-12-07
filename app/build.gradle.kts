@@ -32,5 +32,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel:2.9.4")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("org.commonmark:commonmark:0.33.0")
+    testImplementation("junit:junit:4.13.2")
 }

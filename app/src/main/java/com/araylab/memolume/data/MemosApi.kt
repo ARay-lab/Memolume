@@ -13,6 +13,8 @@ import java.net.URI
 import java.net.URISyntaxException
 import java.net.URLEncoder
 import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import javax.net.ssl.SSLException
 
 internal class Connection(val server: String, val token: String)
@@ -25,6 +27,11 @@ internal data class Memo(
     val attachments: List<MemoAttachment>,
     val location: MemoLocation?,
     val linkedMemos: List<String>,
+    val creator: String = "",
+    val creatorLabel: String = "",
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val tags: List<String> = emptyList(),
 ) {
     val fields get() = MemoFields(content, visibility, attachments.map(MemoAttachment::name), linkedMemos, location)
 }
@@ -64,11 +71,18 @@ internal class MemosApi(private val connection: Connection) {
         return Account(name, label.ifBlank { name.substringAfter('/') })
     }
 
-    suspend fun listMemos(account: Account, pageToken: String?): MemoPage {
+    suspend fun listMemos(
+        account: Account,
+        pageToken: String?,
+        archived: Boolean = false,
+        extraFilter: String? = null,
+    ): MemoPage {
         // The resource name is validated in account(). CEL rejects JSON's escaped slash.
-        val filter = "creator == \"${account.name}\" && parent == null"
+        val baseFilter = "creator == \"${account.name}\" && parent == null"
+        val filter = if (extraFilter.isNullOrBlank()) baseFilter else "$baseFilter && $extraFilter"
         val query = buildString {
-            append("pageSize=30&orderBy=").append(encode("create_time desc"))
+            append("pageSize=30&orderBy=").append(encode("pinned desc, create_time desc"))
+            append("&state=").append(if (archived) "ARCHIVED" else "NORMAL")
             append("&filter=").append(encode(filter))
             if (pageToken != null) append("&pageToken=").append(encode(pageToken))
         }
@@ -85,11 +99,105 @@ internal class MemosApi(private val connection: Connection) {
                 if (memo.optString("creator") == account.name &&
                     memo.text("parent").isBlank() && memoResource.matches(name)
                 ) {
-                    add(decodeMemo(memo))
+                    add(decodeMemo(memo, account.label))
                 }
             }
         }
         return MemoPage(memos, response.text("nextPageToken").ifBlank { null })
+    }
+
+    suspend fun listMemosByDate(
+        account: Account,
+        date: LocalDate,
+        zone: ZoneId,
+        pageToken: String?,
+    ): MemoPage {
+        val start = date.atStartOfDay(zone).toInstant().epochSecond
+        val end = date.plusDays(1).atStartOfDay(zone).toInstant().epochSecond
+        return try {
+            listMemos(
+                account = account,
+                pageToken = pageToken,
+                archived = false,
+                extraFilter = "created_ts >= $start && created_ts < $end",
+            )
+        } catch (error: MemosException) {
+            if (error.failure != Failure.UnsupportedServer) throw error
+            listMemos(
+                account = account,
+                pageToken = pageToken,
+                archived = false,
+                extraFilter = "display_time_after >= $start && display_time_before < $end",
+            )
+        }
+    }
+
+    suspend fun listExploreMemos(pageToken: String?): MemoPage {
+        val filter = "visibility == \"PUBLIC\" && parent == null"
+        val query = buildString {
+            append("pageSize=30&orderBy=").append(encode("create_time desc"))
+            append("&state=NORMAL")
+            append("&filter=").append(encode(filter))
+            if (pageToken != null) append("&pageToken=").append(encode(pageToken))
+        }
+        val response = get("/api/memos?$query")
+        val rows = response.optJSONArray("memos")
+        if (rows == null && response.has("memos") && !response.isNull("memos")) {
+            throw MemosException(Failure.UnsupportedServer)
+        }
+        val creatorNames = mutableMapOf<String, String>()
+        val memos = buildList {
+            for (index in 0 until (rows?.length() ?: 0)) {
+                val memo = rows?.optJSONObject(index)
+                    ?: throw MemosException(Failure.UnsupportedServer)
+                val name = memo.optString("name")
+                if (memo.text("parent").isBlank() && memoResource.matches(name)) {
+                    val creator = memo.text("creator")
+                    val label = if (userPattern.matches(creator)) {
+                        creatorNames.getOrPut(creator) { resolveUserLabel(creator) }
+                    } else ""
+                    add(decodeMemo(memo, label))
+                }
+            }
+        }
+        return MemoPage(memos, response.text("nextPageToken").ifBlank { null })
+    }
+
+    private suspend fun resolveUserLabel(userName: String): String {
+        val fallback = userName.substringAfter('/')
+        val json = runCatching { getIfPresent("/api/$userName") }.getOrNull() ?: return fallback
+        return json.text("displayName").ifBlank { json.text("username") }.ifBlank { fallback }
+    }
+
+    suspend fun updateMemoState(name: String, pinned: Boolean? = null, archived: Boolean? = null): Memo {
+        require(memoResource.matches(name))
+        val body = JSONObject().put("name", name)
+        val mask = mutableListOf<String>()
+        if (pinned != null) {
+            body.put("pinned", pinned)
+            mask += "pinned"
+        }
+        if (archived != null) {
+            body.put("state", if (archived) "ARCHIVED" else "NORMAL")
+            mask += "state"
+        }
+        val response = request(
+            "/api/$name?updateMask=${encode(mask.joinToString(","))}",
+            body = body,
+            method = "PATCH",
+        )
+        return decodeMemo(response)
+    }
+
+    suspend fun updateMemoContent(name: String, content: String): Memo {
+        require(memoResource.matches(name))
+        val body = JSONObject().put("name", name).put("content", content)
+        val response = request(
+            "/api/$name?updateMask=content",
+            body = body,
+            method = "PATCH",
+        )
+        return decodeMemo(response)
     }
 
     suspend fun saveMemo(
@@ -259,21 +367,43 @@ internal class MemosApi(private val connection: Connection) {
         return memo
     }
 
-    private fun decodeMemo(response: JSONObject): Memo {
+    private fun decodeMemo(response: JSONObject, creatorLabel: String = ""): Memo {
         val timestamp = runCatching { Instant.parse(response.text("createTime")) }.getOrNull()
         val attachments = response.objects("attachments").map {
             MemoAttachment(it.text("name"), it.text("filename"), it.text("type"))
         }.filter { attachmentResource.matches(it.name) }
         val name = response.text("name")
+        val content = response.text("content")
+        val creator = response.text("creator")
         val links = response.objects("relations").mapNotNull { relation ->
             if (relation.text("type") == "REFERENCE" && relation.optJSONObject("memo")?.text("name") == name) {
                 relation.optJSONObject("relatedMemo")?.text("name")
             } else null
         }.filter(memoResource::matches).distinct().sorted()
+        val apiTags = response.optJSONArray("tags")?.let { array ->
+            List(array.length()) { array.optString(it) }.filter(String::isNotBlank)
+        }.orEmpty()
+        val tags = extractMemoTags(content, apiTags)
         return Memo(
-            name, response.text("content"), timestamp, MemoVisibility.read(response.text("visibility")),
-            attachments, response.optJSONObject("location")?.let(MemoLocation::fromJson), links,
+            name = name,
+            content = content,
+            createdAt = timestamp,
+            visibility = MemoVisibility.read(response.text("visibility")),
+            attachments = attachments,
+            location = response.optJSONObject("location")?.let(MemoLocation::fromJson),
+            linkedMemos = links,
+            creator = creator,
+            creatorLabel = creatorLabel.ifBlank { creator.substringAfter('/') },
+            pinned = response.optBoolean("pinned", false),
+            archived = response.text("state") == "ARCHIVED",
+            tags = tags,
         )
+    }
+
+    private fun extractMemoTags(content: String, apiTags: List<String>): List<String> {
+        val stripped = content.replace(fencedCodePattern, "")
+        val inlineTags = inlineTagPattern.findAll(stripped).map { it.groupValues[1] }.toList()
+        return (apiTags + inlineTags).map { it.trim('/') }.filter(String::isNotBlank).distinct()
     }
 
     suspend fun download(attachment: MemoAttachment, destination: File, thumbnail: Boolean = false) =
@@ -352,6 +482,8 @@ internal class MemosApi(private val connection: Connection) {
     companion object {
         private val versionPattern = Regex("""v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?""")
         private val userPattern = Regex("""users/[A-Za-z0-9_-]+""")
+        private val fencedCodePattern = Regex("""```[\s\S]*?```""")
+        private val inlineTagPattern = Regex("""(?:^|\s)#([^\s#`\[\](){}.,!?;:'"<>]+)""")
 
         fun connection(address: String, token: String): Connection {
             val uri = try {
