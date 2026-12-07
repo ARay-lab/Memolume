@@ -1,0 +1,378 @@
+package com.araylab.memolume.data
+
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.File
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URISyntaxException
+import java.net.URLEncoder
+import java.time.Instant
+import javax.net.ssl.SSLException
+
+internal class Connection(val server: String, val token: String)
+internal data class Account(val name: String, val label: String)
+internal data class Memo(
+    val name: String,
+    val content: String,
+    val createdAt: Instant?,
+    val visibility: MemoVisibility,
+    val attachments: List<MemoAttachment>,
+    val location: MemoLocation?,
+    val linkedMemos: List<String>,
+) {
+    val fields get() = MemoFields(content, visibility, attachments.map(MemoAttachment::name), linkedMemos, location)
+}
+internal data class MemoPage(val memos: List<Memo>, val nextPageToken: String?)
+
+internal enum class Failure {
+    InvalidAddress, InvalidToken, Unauthorized, Forbidden, UnsupportedServer,
+    Unreachable, Certificate, ServerError, DeviceStorage, MemoRejected, MemoConflict, AttachmentRejected,
+    EditConflict, MemoMissing,
+}
+
+internal class MemosException(val failure: Failure, val status: Int? = null) : IOException() {
+    val rejectedWrite: Boolean get() = status in setOf(400, 401, 403, 413, 422)
+}
+
+internal class MemosApi(private val connection: Connection) {
+    suspend fun checkInstance() {
+        val profile = get("/api/instance/profile", authenticated = false)
+        val version = versionPattern.matchEntire(profile.optString("version"))?.groupValues
+        if (version == null || profile.optBoolean("needsSetup")) {
+            throw MemosException(Failure.UnsupportedServer)
+        }
+        val major = version[1].toIntOrNull() ?: throw MemosException(Failure.UnsupportedServer)
+        val minor = version[2].toIntOrNull() ?: throw MemosException(Failure.UnsupportedServer)
+        val patch = version[3].toIntOrNull() ?: throw MemosException(Failure.UnsupportedServer)
+        if (major < 26 || (major == 26 && (minor < 11 || (minor == 11 && patch < 2)))) {
+            throw MemosException(Failure.UnsupportedServer)
+        }
+    }
+
+    suspend fun account(): Account {
+        val user = get("/api/auth/me").optJSONObject("user")
+            ?: throw MemosException(Failure.UnsupportedServer)
+        val name = user.optString("name")
+        if (!userPattern.matches(name)) throw MemosException(Failure.UnsupportedServer)
+        val label = user.text("displayName").ifBlank { user.text("username") }
+        return Account(name, label.ifBlank { name.substringAfter('/') })
+    }
+
+    suspend fun listMemos(account: Account, pageToken: String?): MemoPage {
+        // The resource name is validated in account(). CEL rejects JSON's escaped slash.
+        val filter = "creator == \"${account.name}\" && parent == null"
+        val query = buildString {
+            append("pageSize=30&orderBy=").append(encode("create_time desc"))
+            append("&filter=").append(encode(filter))
+            if (pageToken != null) append("&pageToken=").append(encode(pageToken))
+        }
+        val response = get("/api/memos?$query")
+        val rows = response.optJSONArray("memos")
+        if (rows == null && response.has("memos") && !response.isNull("memos")) {
+            throw MemosException(Failure.UnsupportedServer)
+        }
+        val memos = buildList {
+            for (index in 0 until (rows?.length() ?: 0)) {
+                val memo = rows?.optJSONObject(index)
+                    ?: throw MemosException(Failure.UnsupportedServer)
+                val name = memo.optString("name")
+                if (memo.optString("creator") == account.name &&
+                    memo.text("parent").isBlank() && memoResource.matches(name)
+                ) {
+                    add(decodeMemo(memo))
+                }
+            }
+        }
+        return MemoPage(memos, response.text("nextPageToken").ifBlank { null })
+    }
+
+    suspend fun saveMemo(
+        account: Account,
+        draft: Draft,
+        file: (DraftAttachment) -> File,
+        beforeSubmit: suspend () -> Unit,
+    ): Memo {
+        if (draft.edit != null) {
+            return updateMemo(account, draft, draft.edit, file, beforeSubmit)
+        }
+        val resource = "memos/${draft.id}"
+        if (draft.pending) {
+            getIfPresent("/api/$resource")?.let { return confirmedMemo(it, account, draft, resource) }
+        }
+        for (attachment in draft.attachments.filter(DraftAttachment::local)) {
+            uploadAttachment(account, attachment, file(attachment))
+        }
+        val body = draft.fields.toJson()
+        beforeSubmit()
+        val response = request("/api/memos?memoId=${encode(draft.id)}", body = body)
+        return confirmedMemo(response, account, draft, resource)
+    }
+
+    suspend fun getOwnMemo(account: Account, name: String): Memo {
+        require(memoResource.matches(name))
+        val response = getIfPresent("/api/$name") ?: throw MemosException(Failure.MemoMissing, 404)
+        if (response.text("creator") != account.name || response.text("name") != name) {
+            throw MemosException(Failure.Forbidden)
+        }
+        return decodeMemo(response)
+    }
+
+    suspend fun deleteMemo(name: String) {
+        require(memoResource.matches(name))
+        try {
+            request("/api/$name", method = "DELETE")
+        } catch (error: MemosException) {
+            if (error.status != 404) throw error
+        }
+    }
+
+    private suspend fun updateMemo(
+        account: Account,
+        draft: Draft,
+        edit: EditBaseline,
+        file: (DraftAttachment) -> File,
+        beforeSubmit: suspend () -> Unit,
+    ): Memo {
+        val initial = edit.fields.toJson()
+        val desired = draft.fields.toJson()
+        val changed = desired.keys().asSequence().filter { initial[it].toString() != desired[it].toString() }.toList()
+        var current = getOwnMemo(account, edit.name)
+        var fields = updateFields(changed, initial, desired, current)
+        if (fields.isEmpty()) return current
+        if ("attachments" in fields) {
+            val existing = current.attachments.map(MemoAttachment::name).toSet()
+            val uploads = draft.attachments.filter { it.local && it.resourceName !in existing }
+            for (attachment in uploads) uploadAttachment(account, attachment, file(attachment))
+            if (uploads.isNotEmpty()) {
+                current = getOwnMemo(account, edit.name)
+                fields = updateFields(changed, initial, desired, current)
+                if (fields.isEmpty()) return current
+            }
+        }
+
+        val body = JSONObject().put("name", edit.name)
+        fields.forEach { body.put(it, desired[it]) }
+        beforeSubmit()
+        val response = request(
+            "/api/${edit.name}?updateMask=${encode(fields.joinToString(","))}",
+            body = body,
+            method = "PATCH",
+        )
+        val updated = decodeMemo(response)
+        val actual = updated.fields.toJson()
+        if (updated.name != edit.name || response.text("creator") != account.name ||
+            changed.any { actual[it].toString() != desired[it].toString() }
+        ) {
+            throw MemosException(Failure.MemoConflict)
+        }
+        return updated
+    }
+
+    private fun updateFields(
+        changed: List<String>,
+        baseline: JSONObject,
+        desired: JSONObject,
+        memo: Memo,
+    ): List<String> {
+        val actual = memo.fields.toJson()
+        return changed.filter { field ->
+            val current = actual[field].toString()
+            if (current == desired[field].toString()) false
+            else {
+                if (current != baseline[field].toString()) throw MemosException(Failure.EditConflict)
+                true
+            }
+        }
+    }
+
+    private suspend fun uploadAttachment(account: Account, attachment: DraftAttachment, file: File) =
+        withContext(Dispatchers.IO) {
+            val resource = attachment.resourceName
+            getIfPresent("/api/$resource")?.let { existing ->
+                verifyAttachment(existing, resource, account)
+                return@withContext
+            }
+            val size = file.length()
+            val metadata = JSONObject().put("filename", attachment.filename).put("type", attachment.mimeType)
+            val spec = JSONObject().put("attachment", metadata)
+                .put("attachmentId", attachment.id).put("totalSize", size.toString())
+            val path = "/api/attachments:upload"
+            val initial = request(path, body = JSONObject().put("spec", spec).put("writeOffset", "0"))
+            val uploadId = initial.text("uploadId")
+            val chunkSize = initial.optInt("maxChunkSize").coerceAtMost(256 * 1024)
+            if (uploadId.isBlank() || chunkSize <= 0 || initial.optLong("committedSize", 0) != 0L) {
+                throw MemosException(Failure.AttachmentRejected)
+            }
+            DataInputStream(file.inputStream().buffered()).use { data ->
+                var position = 0L
+                do {
+                    val length = minOf(size - position, chunkSize.toLong()).toInt()
+                    val bytes = ByteArray(length).also { data.readFully(it) }
+                    val last = position + length == size
+                    val payload = JSONObject().put("uploadId", uploadId).put("writeOffset", position.toString())
+                        .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP)).put("finishWrite", last)
+                    val result = request(path, body = payload)
+                    position += length
+                    if (last) {
+                        val uploaded = result.optJSONObject("attachment")
+                            ?: throw MemosException(Failure.AttachmentRejected)
+                        verifyAttachment(uploaded, resource, account)
+                    } else if (result.optLong("committedSize", -1) != position) {
+                        throw MemosException(Failure.AttachmentRejected)
+                    }
+                } while (!last)
+            }
+        }
+
+    private fun verifyAttachment(json: JSONObject, resource: String, account: Account) {
+        if (json.text("name") != resource || json.text("creator") != account.name) {
+            throw MemosException(Failure.AttachmentRejected)
+        }
+    }
+
+    private suspend fun getIfPresent(path: String): JSONObject? = try {
+        get(path)
+    } catch (error: MemosException) {
+        if (error.status != 404) throw error
+        null
+    }
+
+    private fun confirmedMemo(
+        response: JSONObject,
+        account: Account,
+        draft: Draft,
+        resource: String,
+    ): Memo {
+        val memo = decodeMemo(response)
+        if (memo.name != resource || response.text("creator") != account.name ||
+            memo.visibility != draft.visibility || memo.content != draft.content ||
+            !memo.attachments.map(MemoAttachment::name).containsAll(draft.attachments.map(DraftAttachment::resourceName))
+        ) {
+            throw MemosException(Failure.MemoConflict)
+        }
+        return memo
+    }
+
+    private fun decodeMemo(response: JSONObject): Memo {
+        val timestamp = runCatching { Instant.parse(response.text("createTime")) }.getOrNull()
+        val attachments = response.objects("attachments").map {
+            MemoAttachment(it.text("name"), it.text("filename"), it.text("type"))
+        }.filter { attachmentResource.matches(it.name) }
+        val name = response.text("name")
+        val links = response.objects("relations").mapNotNull { relation ->
+            if (relation.text("type") == "REFERENCE" && relation.optJSONObject("memo")?.text("name") == name) {
+                relation.optJSONObject("relatedMemo")?.text("name")
+            } else null
+        }.filter(memoResource::matches).distinct().sorted()
+        return Memo(
+            name, response.text("content"), timestamp, MemoVisibility.read(response.text("visibility")),
+            attachments, response.optJSONObject("location")?.let(MemoLocation::fromJson), links,
+        )
+    }
+
+    suspend fun download(attachment: MemoAttachment, destination: File, thumbnail: Boolean = false) =
+        withContext(Dispatchers.IO) {
+            require(attachmentResource.matches(attachment.name))
+            val path = "/file/${attachment.name}" + if (thumbnail) "?thumbnail=true" else ""
+            val request = openRequest(path, authenticated = true)
+            try {
+                val status = request.responseCode
+                if (status !in 200..299) throw MemosException(Failure.AttachmentRejected, status)
+                request.inputStream.use { input -> destination.outputStream().use { input.copyTo(it) } }
+            } finally {
+                request.disconnect()
+            }
+        }
+
+    private fun openRequest(path: String, authenticated: Boolean): HttpURLConnection =
+        (URI.create(connection.server + path).toURL().openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            useCaches = false
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            if (authenticated) setRequestProperty("Authorization", "Bearer ${connection.token}")
+        }
+
+    private suspend fun get(path: String, authenticated: Boolean = true): JSONObject =
+        request(path, authenticated)
+
+    private suspend fun request(
+        path: String,
+        authenticated: Boolean = true,
+        body: JSONObject? = null,
+        method: String = if (body == null) "GET" else "POST",
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val request = openRequest(path, authenticated)
+        try {
+            request.requestMethod = method
+            request.setRequestProperty("Accept", "application/json")
+            if (body != null) {
+                val bytes = body.toString().encodeToByteArray()
+                request.doOutput = true
+                request.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                request.setFixedLengthStreamingMode(bytes.size)
+                request.outputStream.use { it.write(bytes) }
+            }
+            val status = request.responseCode
+            when {
+                status in 200..299 -> request.inputStream.bufferedReader(Charsets.UTF_8).use {
+                    val json = it.readText()
+                    if (json.isBlank() && method == "DELETE") JSONObject() else JSONObject(json)
+                }
+                status == 401 -> throw MemosException(Failure.Unauthorized, status)
+                status == 403 -> throw MemosException(Failure.Forbidden, status)
+                status in setOf(400, 413, 422) && body != null ->
+                    throw MemosException(
+                        if (path.startsWith("/api/attachments")) Failure.AttachmentRejected else Failure.MemoRejected,
+                        status,
+                    )
+                status in 300..399 || status in setOf(400, 404, 405, 410, 501) ->
+                    throw MemosException(Failure.UnsupportedServer, status)
+                else -> throw MemosException(Failure.ServerError, status)
+            }
+        } catch (error: MemosException) {
+            throw error
+        } catch (_: SSLException) {
+            throw MemosException(Failure.Certificate)
+        } catch (_: IOException) {
+            throw MemosException(Failure.Unreachable)
+        } catch (_: JSONException) {
+            throw MemosException(Failure.UnsupportedServer)
+        } finally {
+            request.disconnect()
+        }
+    }
+
+    companion object {
+        private val versionPattern = Regex("""v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?""")
+        private val userPattern = Regex("""users/[A-Za-z0-9_-]+""")
+
+        fun connection(address: String, token: String): Connection {
+            val uri = try {
+                URI(address.trim())
+            } catch (_: URISyntaxException) {
+                throw MemosException(Failure.InvalidAddress)
+            }
+            if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank() ||
+                uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null ||
+                uri.port == 0 || uri.port > 65535
+            ) {
+                throw MemosException(Failure.InvalidAddress)
+            }
+            val credential = token.trim()
+            if (credential.isEmpty() || credential.any { it !in '!'..'~' }) {
+                throw MemosException(Failure.InvalidToken)
+            }
+            val server = "https://${uri.rawAuthority}${uri.normalize().rawPath.trimEnd('/')}"
+            return Connection(server, credential)
+        }
+
+        private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+    }
+}
