@@ -456,6 +456,7 @@ private fun MainWorkspace(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var showConnection by rememberSaveable { mutableStateOf(false) }
+    var confirmDisconnect by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     val busy = state.operation != null
@@ -668,7 +669,12 @@ private fun MainWorkspace(
         },
     ) {
         if (showSettings) {
-            SettingsScreen(state, actions, onBack = { showSettings = false })
+            SettingsScreen(
+                state,
+                actions,
+                onRequestDisconnect = { confirmDisconnect = true },
+                onBack = { showSettings = false },
+            )
         } else {
             workspaceState.SaveableStateProvider("workspace", workspaceContent)
         }
@@ -689,9 +695,10 @@ private fun MainWorkspace(
             },
             confirmButton = {
                 TextButton(
+                    enabled = !busy,
                     onClick = {
                         showConnection = false
-                        actions.onDisconnect()
+                        confirmDisconnect = true
                     },
                 ) {
                     Text(stringResource(R.string.disconnect), color = palette.danger)
@@ -700,6 +707,31 @@ private fun MainWorkspace(
             dismissButton = {
                 TextButton(onClick = { showConnection = false }) {
                     Text(stringResource(R.string.close), color = palette.inkSecondary)
+                }
+            },
+        )
+    }
+
+    if (confirmDisconnect) {
+        AlertDialog(
+            onDismissRequest = { confirmDisconnect = false },
+            containerColor = palette.card,
+            title = { Text(stringResource(R.string.disconnect_title), color = palette.ink) },
+            text = { Text(stringResource(R.string.disconnect_message), color = palette.inkSecondary) },
+            confirmButton = {
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        confirmDisconnect = false
+                        actions.onDisconnect()
+                    },
+                ) {
+                    Text(stringResource(R.string.disconnect), color = palette.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDisconnect = false }) {
+                    Text(stringResource(R.string.cancel))
                 }
             },
         )

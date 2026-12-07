@@ -20,7 +20,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -50,14 +49,18 @@ import com.araylab.memolume.BuildConfig
 import com.araylab.memolume.R
 
 @Composable
-internal fun SettingsScreen(state: MemolumeState, actions: MemolumeActions, onBack: () -> Unit) {
+internal fun SettingsScreen(
+    state: MemolumeState,
+    actions: MemolumeActions,
+    onRequestDisconnect: () -> Unit,
+    onBack: () -> Unit,
+) {
     val server = state.server ?: return
     val palette = LocalMemolumePalette.current
     val context = LocalContext.current
     val savingConnection = state.operation == Operation.Connect
     var editing by rememberSaveable { mutableStateOf(false) }
     var submitted by rememberSaveable { mutableStateOf(false) }
-    var confirmDisconnect by rememberSaveable { mutableStateOf(false) }
     var browserUnavailable by rememberSaveable(server) { mutableStateOf(false) }
     val goBack = {
         if (editing) {
@@ -142,7 +145,7 @@ internal fun SettingsScreen(state: MemolumeState, actions: MemolumeActions, onBa
                         TextButton(onClick = { editing = true }, enabled = state.operation == null) {
                             Text(stringResource(R.string.edit_connection))
                         }
-                        TextButton(onClick = { confirmDisconnect = true }, enabled = state.operation == null) {
+                        TextButton(onClick = onRequestDisconnect, enabled = state.operation == null) {
                             Text(stringResource(R.string.disconnect), color = palette.danger)
                         }
                         if (state.failedOperation == Operation.Disconnect) state.failure?.let { ErrorText(it) }
@@ -195,31 +198,6 @@ internal fun SettingsScreen(state: MemolumeState, actions: MemolumeActions, onBa
                 }
             }
         }
-    }
-
-    if (confirmDisconnect) {
-        AlertDialog(
-            onDismissRequest = { confirmDisconnect = false },
-            containerColor = palette.card,
-            title = { Text(stringResource(R.string.disconnect_title), color = palette.ink) },
-            text = { Text(stringResource(R.string.disconnect_message), color = palette.inkSecondary) },
-            confirmButton = {
-                TextButton(
-                    enabled = state.operation == null,
-                    onClick = {
-                        confirmDisconnect = false
-                        actions.onDisconnect()
-                    },
-                ) {
-                    Text(stringResource(R.string.disconnect), color = palette.danger)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDisconnect = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
-        )
     }
 }
 
