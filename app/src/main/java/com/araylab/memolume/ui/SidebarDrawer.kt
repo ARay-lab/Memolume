@@ -161,6 +161,7 @@ internal fun MemolumeSidebarSheet(
                         count = null,
                         selected = state.destination == NavDestination.Explore,
                         palette = palette,
+                        enabled = state.canEnterExplore,
                         onClick = { onSelectDestination(NavDestination.Explore) },
                     )
                     SidebarNavItem(
@@ -177,6 +178,7 @@ internal fun MemolumeSidebarSheet(
                         count = state.archivedMemos.size.takeIf { it > 0 },
                         selected = state.destination == NavDestination.Archived,
                         palette = palette,
+                        enabled = state.operation == null,
                         onClick = { onSelectDestination(NavDestination.Archived) },
                     )
                 }
@@ -543,6 +545,7 @@ private fun SidebarNavItem(
     count: Int?,
     selected: Boolean,
     palette: MemolumePalette,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Row(
@@ -551,7 +554,7 @@ private fun SidebarNavItem(
             .height(42.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(if (selected) palette.accentSoft else Color.Transparent)
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,

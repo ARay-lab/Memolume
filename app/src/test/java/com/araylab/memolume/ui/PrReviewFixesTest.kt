@@ -21,6 +21,69 @@ import java.time.ZoneId
 class PrReviewFixesTest {
 
     @Test
+    fun archivingAndRestoringMovesMemoBetweenFeedsAndInvalidatesOldOffsets() {
+        val zone = ZoneId.systemDefault()
+        val date = LocalDate.of(2026, 12, 7)
+        val memo = memoOn("memos/move", date, zone, "Move this memo")
+        val other = memoOn("memos/keep", date, zone, "Keep this memo")
+        val initial = MemolumeState(
+            memos = listOf(memo, other),
+            dateMemos = listOf(memo, other),
+            exploreMemos = listOf(memo),
+            nextPageToken = "active-offset",
+            archivedNextPageToken = "archive-offset",
+            dateNextPageToken = "date-offset",
+            selectedDate = date,
+            viewingMemoName = memo.name,
+        )
+
+        val archivedMemo = memo.copy(archived = true)
+        val archived = initial.moveMemoAfterArchiveChange(archivedMemo)
+        assertEquals(listOf(other), archived.memos)
+        assertEquals(listOf(other), archived.dateMemos)
+        assertEquals(listOf(archivedMemo), archived.archivedMemos)
+        assertTrue(archived.exploreMemos.isEmpty())
+        assertNull(archived.viewingMemoName)
+        assertNull(archived.nextPageToken)
+        assertNull(archived.archivedNextPageToken)
+        assertNull(archived.dateNextPageToken)
+
+        val restored = archived.moveMemoAfterArchiveChange(memo.copy(pinned = true))
+        assertTrue(restored.archivedMemos.isEmpty())
+        assertEquals(listOf(memo.copy(pinned = true), other), restored.memos)
+        assertEquals(restored.memos, restored.dateMemos)
+    }
+
+    @Test
+    fun reenteringExploreAfterArchivingRefreshesNonEmptyCacheAndRestoresPagination() {
+        val date = LocalDate.of(2026, 12, 7)
+        val zone = ZoneId.systemDefault()
+        val archivedMemo = memoOn("memos/public", date, zone, "Public memo").copy(visibility = MemoVisibility.PUBLIC)
+        val remainingMemo = memoOn("memos/remaining", date, zone, "Remaining memo").copy(visibility = MemoVisibility.PUBLIC)
+        val nextMemo = memoOn("memos/next", date, zone, "Next memo").copy(visibility = MemoVisibility.PUBLIC)
+        val timeline = MemolumeState(
+            memos = listOf(archivedMemo),
+            exploreMemos = listOf(archivedMemo, remainingMemo),
+            exploreNextPageToken = "old-offset",
+        )
+        assertFalse(timeline.shouldLoadExploreOnEntry)
+
+        val reopened = timeline.moveMemoAfterArchiveChange(archivedMemo.copy(archived = true))
+            .copy(destination = NavDestination.Explore)
+        assertEquals(listOf(remainingMemo), reopened.exploreMemos)
+        assertNull(MemoFeedPagination.activeNextPageToken(reopened))
+        assertTrue(reopened.shouldLoadExploreOnEntry)
+
+        val refreshed = MemoFeedPagination.applyExplorePage(reopened, null, MemoPage(listOf(remainingMemo), "new-offset"))
+        assertFalse(refreshed.shouldLoadExploreOnEntry)
+        assertEquals("new-offset", MemoFeedPagination.activeNextPageToken(refreshed))
+
+        val paged = MemoFeedPagination.applyExplorePage(refreshed, "new-offset", MemoPage(listOf(nextMemo), null))
+        assertEquals(listOf(remainingMemo, nextMemo), paged.exploreMemos)
+        assertFalse(MemoFeedPagination.shouldShowLoadMore(paged))
+    }
+
+    @Test
     fun togglingSecondDuplicateUncheckedTaskOnlyModifiesSecondLine() {
         val original = """
             购物清单

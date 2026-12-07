@@ -97,12 +97,14 @@
     <string name="empty_explore">No public memos on this instance yet.</string>
     <string name="empty_resources">No attachments yet.</string>
     <string name="empty_archived">No archived memos.</string>
+    <string name="empty_archived_help">Memos you archive from the timeline will appear here.</string>
+    <string name="back_to_timeline">Back to timeline</string>
     <string name="empty_date">No memos on this day.</string>
     <string name="empty_search">No matching memos found.</string>
     <string name="pin_memo">Pin</string>
     <string name="unpin_memo">Unpin</string>
     <string name="archive_memo">Archive</string>
-    <string name="unarchive_memo">Restore</string>
+    <string name="unarchive_memo">Restore to timeline</string>
     <string name="theme_system">Auto</string>
     <string name="theme_light">Light</string>
     <string name="theme_dark">Dark</string>

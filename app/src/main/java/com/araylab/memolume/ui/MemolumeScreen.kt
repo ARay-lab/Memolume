@@ -87,6 +87,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -699,7 +700,9 @@ private fun MemoFeedList(
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 104.dp),
+            contentPadding = PaddingValues(
+                start = 16.dp, end = 16.dp, top = 4.dp, bottom = if (isArchived) 24.dp else 104.dp,
+            ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (state.failure != null && state.failedOperation != Operation.More) {
@@ -718,7 +721,7 @@ private fun MemoFeedList(
                 }
             }
 
-            if (filteredMemos.isEmpty() && state.failure == null && !refreshing) {
+            if (filteredMemos.isEmpty() && state.failure == null && !refreshing && (!isArchived || !showLoadMore)) {
                 item {
                     val emptyText = when {
                         state.searchQuery.isNotBlank() -> stringResource(R.string.empty_search)
@@ -727,12 +730,32 @@ private fun MemoFeedList(
                         isArchived -> stringResource(R.string.empty_archived)
                         else -> stringResource(R.string.empty_timeline)
                     }
-                    Text(
-                        text = emptyText,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = palette.inkSecondary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 32.dp),
-                    )
+                    if (isArchived && state.searchQuery.isBlank()) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 40.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(MemolumeIcons.Archive, contentDescription = null, tint = palette.accentText)
+                            Text(emptyText, style = MaterialTheme.typography.titleMedium, color = palette.ink)
+                            Text(
+                                text = stringResource(R.string.empty_archived_help),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.inkSecondary,
+                                textAlign = TextAlign.Center,
+                            )
+                            TextButton(onClick = { actions.onSelectDestination(NavDestination.Timeline) }) {
+                                Text(stringResource(R.string.back_to_timeline), color = palette.accentText)
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = emptyText,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = palette.inkSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 32.dp),
+                        )
+                    }
                 }
             }
 
@@ -741,6 +764,7 @@ private fun MemoFeedList(
                 MemoFeedCard(
                     memo = memo,
                     isExplore = isExplore,
+                    showRestore = isArchived && memo.archived && isOwn,
                     isOwn = isOwn,
                     busy = busy,
                     actions = actions,
@@ -782,6 +806,7 @@ private fun MemoFeedList(
 private fun MemoFeedCard(
     memo: Memo,
     isExplore: Boolean,
+    showRestore: Boolean,
     isOwn: Boolean,
     busy: Boolean,
     actions: MemolumeActions,
@@ -857,6 +882,7 @@ private fun MemoFeedCard(
                     onTogglePin = { actions.onTogglePin(memo) },
                     onToggleArchive = { actions.onToggleArchive(memo) },
                     onDelete = onDelete,
+                    showArchiveAction = !showRestore,
                 )
             }
         }
@@ -899,6 +925,17 @@ private fun MemoFeedCard(
         }
         for (attachment in otherFiles.take(2)) {
             AttachmentRowPill(attachment, palette) { actions.onOpenAttachment(attachment) }
+        }
+
+        if (showRestore) {
+            TextButton(
+                onClick = { actions.onToggleArchive(memo) },
+                enabled = !busy,
+                modifier = Modifier.align(Alignment.End),
+                colors = ButtonDefaults.textButtonColors(contentColor = palette.accentText),
+            ) {
+                Text(stringResource(R.string.unarchive_memo))
+            }
         }
     }
 }
@@ -1445,6 +1482,7 @@ private fun MemoActionsMenu(
     onTogglePin: () -> Unit,
     onToggleArchive: () -> Unit,
     onDelete: () -> Unit,
+    showArchiveAction: Boolean = true,
 ) {
     val palette = LocalMemolumePalette.current
     var open by remember { mutableStateOf(false) }
@@ -1476,10 +1514,12 @@ private fun MemoActionsMenu(
                 text = { Text(stringResource(if (memo.pinned) R.string.unpin_memo else R.string.pin_memo), color = palette.ink) },
                 onClick = { open = false; onTogglePin() },
             )
-            DropdownMenuItem(
-                text = { Text(stringResource(if (memo.archived) R.string.unarchive_memo else R.string.archive_memo), color = palette.ink) },
-                onClick = { open = false; onToggleArchive() },
-            )
+            if (showArchiveAction) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(if (memo.archived) R.string.unarchive_memo else R.string.archive_memo), color = palette.ink) },
+                    onClick = { open = false; onToggleArchive() },
+                )
+            }
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.delete_memo), color = palette.danger) },
                 onClick = { open = false; onDelete() },
