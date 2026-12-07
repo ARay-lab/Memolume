@@ -212,6 +212,123 @@ class PrReviewFixesTest {
         assertEquals(listOf(dateResult), MemoFeedPagination.visibleMemos(state, zone))
     }
 
+    @Test
+    fun concurrentTimelineLoadMoreFinishingBeforeServerDateQueryPreservesLoadedPageAndToken() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val today = LocalDate.of(2026, 12, 7)
+        val targetDate = LocalDate.of(2026, 12, 2)
+        val page1Memo = memoOn("memos/p1", today, zone, "Page 1")
+        val page2Memo = memoOn("memos/p2", today.minusDays(1), zone, "Page 2")
+        val dateMemo = memoOn("memos/d1", targetDate, zone, "Target date")
+
+        var state = MemolumeState(
+            memos = listOf(page1Memo),
+            nextPageToken = "page-2",
+        )
+        val dateQueryStarted = CompletableDeferred<Unit>()
+        val dateQueryGate = CompletableDeferred<Unit>()
+
+        val coordinator = DateSelectionCoordinator(
+            scope = this,
+            readState = { state },
+            writeState = { state = it },
+            loadDate = { date, snapshot ->
+                MemoFeedPagination.loadDateWithFallback(
+                    date = date,
+                    zone = zone,
+                    initialTimelineMemos = snapshot.memos,
+                    initialTimelineNextToken = snapshot.nextPageToken,
+                    fetchDatePage = {
+                        dateQueryStarted.complete(Unit)
+                        dateQueryGate.await()
+                        MemoPage(listOf(dateMemo), nextPageToken = "date-2")
+                    },
+                    fetchTimelinePage = { error("Fallback should not run when server query succeeds") },
+                )
+            },
+        )
+
+        coordinator.select(targetDate)
+        dateQueryStarted.await()
+
+        // Concurrent timeline "Load more" finishes before the slower server date query completes.
+        state = state.copy(
+            memos = (state.memos + page2Memo).distinctBy(Memo::name),
+            nextPageToken = "page-3",
+        )
+
+        dateQueryGate.complete(Unit)
+        yield()
+        yield()
+
+        assertTrue(state.dateFilterUsesServerQuery)
+        assertEquals(listOf(dateMemo), state.dateMemos)
+        assertEquals("date-2", state.dateNextPageToken)
+        assertEquals(listOf(page1Memo, page2Memo), state.memos)
+        assertEquals("page-3", state.nextPageToken)
+
+        // Deselecting the date restores the full timeline including the concurrently loaded page.
+        coordinator.select(null)
+        assertEquals(listOf(page1Memo, page2Memo), MemoFeedPagination.visibleMemos(state, zone))
+        assertEquals("page-3", MemoFeedPagination.activeNextPageToken(state))
+    }
+
+    @Test
+    fun concurrentTimelineLoadMoreFinishingBeforeFallbackDateQueryMergesWithoutDroppingPages() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val today = LocalDate.of(2026, 12, 7)
+        val targetDate = LocalDate.of(2026, 12, 2)
+        val page1Memo = memoOn("memos/p1", today, zone, "Page 1")
+        val page2Memo = memoOn("memos/p2", targetDate, zone, "Page 2 target")
+        val page3Memo = memoOn("memos/p3", targetDate.minusDays(1), zone, "Page 3 older")
+
+        var state = MemolumeState(
+            memos = listOf(page1Memo),
+            nextPageToken = "page-2",
+        )
+        val fallbackStarted = CompletableDeferred<Unit>()
+        val fallbackGate = CompletableDeferred<Unit>()
+
+        val coordinator = DateSelectionCoordinator(
+            scope = this,
+            readState = { state },
+            writeState = { state = it },
+            loadDate = { date, snapshot ->
+                MemoFeedPagination.loadDateWithFallback(
+                    date = date,
+                    zone = zone,
+                    initialTimelineMemos = snapshot.memos,
+                    initialTimelineNextToken = snapshot.nextPageToken,
+                    fetchDatePage = { throw MemosException(Failure.UnsupportedServer, 400) },
+                    fetchTimelinePage = { cursor ->
+                        assertEquals("page-2", cursor)
+                        fallbackStarted.complete(Unit)
+                        fallbackGate.await()
+                        MemoPage(listOf(page2Memo), nextPageToken = "page-3")
+                    },
+                )
+            },
+        )
+
+        coordinator.select(targetDate)
+        fallbackStarted.await()
+
+        // Concurrent timeline pagination advances past page 2 and page 3 before fallback returns.
+        state = state.copy(
+            memos = listOf(page1Memo, page2Memo, page3Memo),
+            nextPageToken = "page-4",
+        )
+
+        fallbackGate.complete(Unit)
+        yield()
+        yield()
+
+        assertFalse(state.dateFilterUsesServerQuery)
+        assertEquals(listOf(page1Memo, page2Memo, page3Memo), state.memos)
+        assertEquals("page-4", state.nextPageToken)
+        assertEquals(listOf(page2Memo), state.dateMemos)
+    }
+
     private fun memoOn(name: String, date: LocalDate, zone: ZoneId, content: String) = Memo(
         name = name,
         content = content,

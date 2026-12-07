@@ -85,6 +85,7 @@ internal data class DateLoadOutcome(
     val dateMemos: List<Memo>,
     val dateNextToken: String?,
     val usedServerQuery: Boolean,
+    val consumedCursors: Set<String> = emptySet(),
 )
 
 internal object MemoFeedPagination {
@@ -148,6 +149,7 @@ internal object MemoFeedPagination {
         var accumulated = initialTimelineMemos
         var cursor = initialTimelineNextToken
         var pagesFetched = 0
+        val consumedCursors = linkedSetOf<String>()
 
         fun hasTargetDate(list: List<Memo>): Boolean =
             list.any { it.createdAt?.atZone(zone)?.toLocalDate() == date }
@@ -158,9 +160,10 @@ internal object MemoFeedPagination {
             }
 
         while (cursor != null && pagesFetched < maxFallbackPages && !hasTargetDate(accumulated) && !crossedBeforeDate(accumulated)) {
+            consumedCursors += cursor
             val page = fetchTimelinePage(cursor)
             accumulated = (accumulated + page.memos).distinctBy(Memo::name)
-            cursor = page.nextPageToken?.takeUnless { it == cursor }
+            cursor = page.nextPageToken?.takeUnless { it == cursor || it in consumedCursors }
             pagesFetched++
         }
 
@@ -170,6 +173,43 @@ internal object MemoFeedPagination {
             dateMemos = accumulated.filter { it.createdAt?.atZone(zone)?.toLocalDate() == date },
             dateNextToken = null,
             usedServerQuery = false,
+            consumedCursors = consumedCursors,
+        )
+    }
+
+    /**
+     * Merges a completed date query into [latest] without clobbering newer timeline pages loaded
+     * concurrently since [snapshot] was captured.
+     */
+    fun applyDateOutcome(
+        latest: MemolumeState,
+        snapshot: MemolumeState,
+        outcome: DateLoadOutcome,
+    ): MemolumeState {
+        if (outcome.usedServerQuery) {
+            return latest.copy(
+                dateMemos = outcome.dateMemos,
+                dateNextPageToken = outcome.dateNextToken,
+                dateFilterUsesServerQuery = true,
+            )
+        }
+        val mergedTimeline = (latest.memos + outcome.timelineMemos)
+            .distinctBy(Memo::name)
+            .sortedWith(compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt })
+        val nextTimelineToken = if (
+            latest.nextPageToken == snapshot.nextPageToken ||
+            latest.nextPageToken in outcome.consumedCursors
+        ) {
+            outcome.timelineNextToken
+        } else {
+            latest.nextPageToken
+        }
+        return latest.copy(
+            memos = mergedTimeline,
+            nextPageToken = nextTimelineToken,
+            dateMemos = outcome.dateMemos,
+            dateNextPageToken = outcome.dateNextToken,
+            dateFilterUsesServerQuery = false,
         )
     }
 }
@@ -220,15 +260,7 @@ internal class DateSelectionCoordinator(
                 if (token == requestToken && outcome != null) {
                     val latest = readState()
                     if (latest.selectedDate == next) {
-                        writeState(
-                            latest.copy(
-                                memos = outcome.timelineMemos,
-                                nextPageToken = outcome.timelineNextToken,
-                                dateMemos = outcome.dateMemos,
-                                dateNextPageToken = outcome.dateNextToken,
-                                dateFilterUsesServerQuery = outcome.usedServerQuery,
-                            ),
-                        )
+                        writeState(MemoFeedPagination.applyDateOutcome(latest, snapshot, outcome))
                     }
                 }
             } catch (error: CancellationException) {
@@ -319,15 +351,10 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
                 val date = current.selectedDate
                 perform(Operation.Refresh) {
                     readMemos()
-                    val outcome = loadDateOutcome(date, mutableState.value)
+                    val snapshot = mutableState.value
+                    val outcome = loadDateOutcome(date, snapshot)
                     if (outcome != null && mutableState.value.selectedDate == date) {
-                        mutableState.value = mutableState.value.copy(
-                            memos = outcome.timelineMemos,
-                            nextPageToken = outcome.timelineNextToken,
-                            dateMemos = outcome.dateMemos,
-                            dateNextPageToken = outcome.dateNextToken,
-                            dateFilterUsesServerQuery = outcome.usedServerQuery,
-                        )
+                        mutableState.value = MemoFeedPagination.applyDateOutcome(mutableState.value, snapshot, outcome)
                     }
                 }
             }
