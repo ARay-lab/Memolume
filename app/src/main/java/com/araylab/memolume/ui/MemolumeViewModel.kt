@@ -87,6 +87,31 @@ internal data class MemolumeState(
     val canEnterExplore: Boolean get() = !shouldLoadExploreOnEntry || operation == null || operation == Operation.LoadDate
     val canEnterResources: Boolean get() = operation == null || operation == Operation.LoadDate
 
+    fun withVerifiedConnection(
+        server: String,
+        account: Account,
+        firstPage: MemoPage,
+        hasDraft: Boolean,
+    ): MemolumeState {
+        val sameWorkspace = this.server == server && accountName == account.name
+        val workspace = if (sameWorkspace) this else MemolumeState(
+            themePreference = themePreference,
+            operation = operation,
+        )
+        val connected = workspace.copy(
+            server = server,
+            account = account.label,
+            accountName = account.name,
+            hasDraft = hasDraft,
+        )
+        // The loaded timeline and its continuation cursor belong to the same result window.
+        return if (sameWorkspace && (memos.isNotEmpty() || nextPageToken != null)) {
+            connected
+        } else {
+            MemoFeedPagination.applyTimelinePage(connected, null, firstPage)
+        }
+    }
+
     fun moveMemoAfterArchiveChange(memo: Memo): MemolumeState {
         val order = compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }
         fun List<Memo>.moveHere(include: Boolean): List<Memo> {
@@ -413,23 +438,11 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         client.checkInstance()
         val verifiedAccount = client.account()
         val page = client.listMemos(verifiedAccount, null)
+        val hasDraft = drafts.exists(connection.server, verifiedAccount)
         store.save(connection, verifiedAccount)
         api = client
         account = verifiedAccount
-        val current = mutableState.value
-        val workspace = if (current.server == connection.server && current.accountName == verifiedAccount.name) {
-            current
-        } else {
-            MemolumeState(themePreference = current.themePreference, operation = current.operation)
-        }
-        mutableState.value = workspace.copy(
-            server = connection.server,
-            account = verifiedAccount.label,
-            accountName = verifiedAccount.name,
-            memos = page.memos.distinctBy(Memo::name),
-            nextPageToken = page.nextPageToken,
-            hasDraft = drafts.exists(connection.server, verifiedAccount),
-        )
+        mutableState.value = mutableState.value.withVerifiedConnection(connection.server, verifiedAccount, page, hasDraft)
     }
 
     fun refresh() {

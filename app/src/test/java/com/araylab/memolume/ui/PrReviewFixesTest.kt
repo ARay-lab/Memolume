@@ -1,5 +1,6 @@
 package com.araylab.memolume.ui
 
+import com.araylab.memolume.data.Account
 import com.araylab.memolume.data.Failure
 import com.araylab.memolume.data.Memo
 import com.araylab.memolume.data.MemoPage
@@ -19,6 +20,51 @@ import java.time.LocalDate
 import java.time.ZoneId
 
 class PrReviewFixesTest {
+
+    @Test
+    fun updatingTokenKeepsTheTagResultAndCursorFromTheSecondPage() {
+        val zone = ZoneId.of("UTC")
+        val date = LocalDate.of(2026, 12, 7)
+        val newest = memoOn("memos/newest", date, zone, "Latest note")
+        val older = memoOn("memos/older", date.minusDays(1), zone, "Older note")
+            .copy(tags = listOf("archive"))
+        val server = "https://memos.example.com"
+        val user = Account("users/1", "Author")
+        val firstPage = MemoPage(listOf(newest), "page-2")
+        val firstLoad = MemolumeState().withVerifiedConnection(server, user, firstPage, hasDraft = false)
+        val filtered = MemoFeedPagination.applyTimelinePage(
+            firstLoad, "page-2", MemoPage(listOf(older), "page-3"),
+        ).copy(destination = NavDestination.Tag("archive"))
+
+        val updated = filtered.withVerifiedConnection(server, user, firstPage, hasDraft = false)
+
+        assertEquals(listOf(newest, older), updated.memos)
+        assertEquals(listOf(older), MemoFeedPagination.visibleMemos(updated, zone))
+        assertEquals("page-3", MemoFeedPagination.activeNextPageToken(updated))
+    }
+
+    @Test
+    fun changingAccountsStartsWithOnlyTheNewAccountsFirstPage() {
+        val date = LocalDate.of(2026, 12, 7)
+        val zone = ZoneId.of("UTC")
+        val server = "https://memos.example.com"
+        val oldMemo = memoOn("memos/old", date, zone, "Old account note")
+        val newMemo = memoOn("memos/new", date, zone, "New account note")
+        val connected = MemolumeState(themePreference = ThemePreference.DARK)
+            .withVerifiedConnection(server, Account("users/1", "First"), MemoPage(listOf(oldMemo), "old-cursor"), false)
+            .copy(destination = NavDestination.Tag("archive"), searchQuery = "old")
+
+        val switched = connected.withVerifiedConnection(
+            server, Account("users/2", "Second"), MemoPage(listOf(newMemo), "new-cursor"), hasDraft = true,
+        )
+
+        assertEquals(NavDestination.Timeline, switched.destination)
+        assertEquals("", switched.searchQuery)
+        assertEquals(listOf(newMemo), switched.memos)
+        assertEquals("new-cursor", switched.nextPageToken)
+        assertEquals(ThemePreference.DARK, switched.themePreference)
+        assertTrue(switched.hasDraft)
+    }
 
     @Test
     fun archivingAndRestoringMovesMemoBetweenFeedsAndInvalidatesOldOffsets() {
