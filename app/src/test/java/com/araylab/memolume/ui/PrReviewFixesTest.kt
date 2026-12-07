@@ -114,8 +114,8 @@ class PrReviewFixesTest {
             if (name == tagged.name) unpinned else null
         }
         val updated = previous.withVerifiedConnection(
-            server, user, refreshed, hasDraft = false, retainedMemos = retained,
-        )
+            server, user, refreshed, hasDraft = false,
+        ).withRetainedTimelineMemos(retained)
 
         assertEquals(listOf(deleted.name, tagged.name), requested)
         assertEquals(listOf(newest, replacement), updated.pagedTimelineMemos)
@@ -129,6 +129,37 @@ class PrReviewFixesTest {
         assertTrue(loadedMore.retainedTimelineMemoNames.isEmpty())
         assertEquals(listOf(newestVersion), MemoFeedPagination.visibleMemos(loadedMore, zone))
         assertEquals("fresh-page-3", MemoFeedPagination.activeNextPageToken(loadedMore))
+    }
+
+    @Test
+    fun failedIndividualLookupDoesNotDiscardOtherVerifiedMemosOrAffectTheCursor() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val date = LocalDate.of(2026, 12, 7)
+        val first = memoOn("memos/first", date, zone, "First page")
+        val unavailable = memoOn("memos/unavailable", date.minusDays(1), zone, "Temporarily unavailable")
+        val available = memoOn("memos/available", date.minusDays(2), zone, "Still available")
+        val refreshed = MemoPage(listOf(first), "next-cursor")
+
+        val retained = MemoFeedPagination.revalidateMissingTimelineMemos(
+            listOf(first, unavailable, available), refreshed,
+        ) { name ->
+            when (name) {
+                unavailable.name -> throw MemosException(Failure.ServerError, 500)
+                available.name -> available
+                else -> error("The refreshed page already contains $name")
+            }
+        }
+        val state = MemolumeState().withVerifiedConnection(
+            "https://memos.example.com", Account("users/1", "Author"), refreshed, hasDraft = false,
+        ).withRetainedTimelineMemos(retained)
+
+        assertEquals(listOf(first, available), state.memos)
+        assertEquals("next-cursor", state.nextPageToken)
+        val nextPage = MemoFeedPagination.applyTimelinePage(
+            state, "next-cursor", MemoPage(listOf(unavailable), null),
+        )
+        assertEquals(listOf(first, unavailable, available), nextPage.memos)
+        assertNull(nextPage.nextPageToken)
     }
 
     @Test

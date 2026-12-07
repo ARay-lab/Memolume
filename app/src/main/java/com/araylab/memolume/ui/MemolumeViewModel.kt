@@ -99,7 +99,6 @@ internal data class MemolumeState(
         account: Account,
         timeline: MemoPage,
         hasDraft: Boolean,
-        retainedMemos: List<Memo> = emptyList(),
     ): MemolumeState {
         val workspace = if (matchesConnection(server, account)) this else MemolumeState(
             themePreference = themePreference,
@@ -111,10 +110,13 @@ internal data class MemolumeState(
             accountName = account.name,
             hasDraft = hasDraft,
         )
-        val refreshed = MemoFeedPagination.applyTimelinePage(connected, null, timeline)
-        if (retainedMemos.isEmpty()) return refreshed
-        return refreshed.copy(
-            memos = (refreshed.memos + retainedMemos).sortedWith(timelineOrder),
+        return MemoFeedPagination.applyTimelinePage(connected, null, timeline)
+    }
+
+    fun withRetainedTimelineMemos(retainedMemos: List<Memo>): MemolumeState {
+        if (retainedMemos.isEmpty()) return this
+        return copy(
+            memos = (memos + retainedMemos).sortedWith(timelineOrder),
             retainedTimelineMemoNames = retainedMemos.mapTo(mutableSetOf(), Memo::name),
         )
     }
@@ -195,7 +197,13 @@ internal object MemoFeedPagination {
         if (refreshed.nextPageToken == null) return emptyList()
         val pagedNames = refreshed.memos.mapTo(hashSetOf(), Memo::name)
         return previouslyLoaded.mapNotNull { memo ->
-            if (memo.name in pagedNames) null else fetchMemo(memo.name)
+            if (memo.name in pagedNames) return@mapNotNull null
+            try {
+                fetchMemo(memo.name)
+            } catch (_: MemosException) {
+                // This optional lookup can be retried through normal pagination.
+                null
+            }
         }
     }
 
@@ -497,16 +505,17 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         val timeline = MemoFeedPagination.reloadTimelineWindow(pagedMemos) { cursor ->
             client.listMemos(verifiedAccount, cursor)
         }
-        val retainedMemos = MemoFeedPagination.revalidateMissingTimelineMemos(previouslyLoaded, timeline) { name ->
-            client.findTimelineMemo(verifiedAccount, name)
-        }
         val hasDraft = drafts.exists(connection.server, verifiedAccount)
         store.save(connection, verifiedAccount)
         api = client
         account = verifiedAccount
         mutableState.value = mutableState.value.withVerifiedConnection(
-            connection.server, verifiedAccount, timeline, hasDraft, retainedMemos,
+            connection.server, verifiedAccount, timeline, hasDraft,
         )
+        val retainedMemos = MemoFeedPagination.revalidateMissingTimelineMemos(previouslyLoaded, timeline) { name ->
+            client.findTimelineMemo(verifiedAccount, name)
+        }
+        mutableState.value = mutableState.value.withRetainedTimelineMemos(retainedMemos)
     }
 
     fun refresh() {
