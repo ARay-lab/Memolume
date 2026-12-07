@@ -87,14 +87,16 @@ internal data class MemolumeState(
     val canEnterExplore: Boolean get() = !shouldLoadExploreOnEntry || operation == null || operation == Operation.LoadDate
     val canEnterResources: Boolean get() = operation == null || operation == Operation.LoadDate
 
+    fun matchesConnection(server: String, account: Account): Boolean =
+        this.server == server && accountName == account.name
+
     fun withVerifiedConnection(
         server: String,
         account: Account,
-        firstPage: MemoPage,
+        timeline: MemoPage,
         hasDraft: Boolean,
     ): MemolumeState {
-        val sameWorkspace = this.server == server && accountName == account.name
-        val workspace = if (sameWorkspace) this else MemolumeState(
+        val workspace = if (matchesConnection(server, account)) this else MemolumeState(
             themePreference = themePreference,
             operation = operation,
         )
@@ -104,12 +106,7 @@ internal data class MemolumeState(
             accountName = account.name,
             hasDraft = hasDraft,
         )
-        // The loaded timeline and its continuation cursor belong to the same result window.
-        return if (sameWorkspace && (memos.isNotEmpty() || nextPageToken != null)) {
-            connected
-        } else {
-            MemoFeedPagination.applyTimelinePage(connected, null, firstPage)
-        }
+        return MemoFeedPagination.applyTimelinePage(connected, null, timeline)
     }
 
     fun moveMemoAfterArchiveChange(memo: Memo): MemolumeState {
@@ -149,6 +146,33 @@ internal data class DateLoadOutcome(
 )
 
 internal object MemoFeedPagination {
+    suspend fun reloadTimelineWindow(
+        previouslyLoaded: List<Memo>,
+        fetchPage: suspend (String?) -> MemoPage,
+    ): MemoPage {
+        val order = compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }
+        val boundary = previouslyLoaded.maxWithOrNull(order)
+        val boundaryNames = previouslyLoaded.filter { boundary != null && order.compare(it, boundary) == 0 }
+            .mapTo(mutableSetOf(), Memo::name)
+        val memos = linkedMapOf<String, Memo>()
+        val requestedCursors = mutableSetOf<String?>()
+        var cursor: String? = null
+
+        // Start from the latest page and continue through the old window even if new notes shifted it.
+        do {
+            requestedCursors += cursor
+            val page = fetchPage(cursor)
+            for (memo in page.memos) {
+                memos.putIfAbsent(memo.name, memo)
+                boundaryNames.remove(memo.name)
+            }
+            cursor = page.nextPageToken?.takeUnless { it in requestedCursors }
+            val passedBoundary = boundary != null && page.memos.any { order.compare(it, boundary) > 0 }
+        } while (cursor != null && boundaryNames.isNotEmpty() && !passedBoundary)
+
+        return MemoPage(memos.values.toList(), cursor)
+    }
+
     fun visibleMemos(state: MemolumeState, zone: ZoneId): List<Memo> {
         val selectedDate = state.selectedDate
         val sourceList = when {
@@ -437,12 +461,19 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         val client = MemosApi(connection)
         client.checkInstance()
         val verifiedAccount = client.account()
-        val page = client.listMemos(verifiedAccount, null)
+        val current = mutableState.value
+        val previouslyLoaded = current.memos.takeIf { current.matchesConnection(connection.server, verifiedAccount) }
+            .orEmpty()
+        val timeline = MemoFeedPagination.reloadTimelineWindow(previouslyLoaded) { cursor ->
+            client.listMemos(verifiedAccount, cursor)
+        }
         val hasDraft = drafts.exists(connection.server, verifiedAccount)
         store.save(connection, verifiedAccount)
         api = client
         account = verifiedAccount
-        mutableState.value = mutableState.value.withVerifiedConnection(connection.server, verifiedAccount, page, hasDraft)
+        mutableState.value = mutableState.value.withVerifiedConnection(
+            connection.server, verifiedAccount, timeline, hasDraft,
+        )
     }
 
     fun refresh() {

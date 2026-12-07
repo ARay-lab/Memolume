@@ -22,12 +22,13 @@ import java.time.ZoneId
 class PrReviewFixesTest {
 
     @Test
-    fun updatingTokenKeepsTheTagResultAndCursorFromTheSecondPage() {
+    fun updatingTokenKeepsTheTagResultWhenTheLatestPageChanges() = runBlocking {
         val zone = ZoneId.of("UTC")
         val date = LocalDate.of(2026, 12, 7)
         val newest = memoOn("memos/newest", date, zone, "Latest note")
         val older = memoOn("memos/older", date.minusDays(1), zone, "Older note")
             .copy(tags = listOf("archive"))
+        val added = memoOn("memos/added", date.plusDays(1), zone, "Note added on the web")
         val server = "https://memos.example.com"
         val user = Account("users/1", "Author")
         val firstPage = MemoPage(listOf(newest), "page-2")
@@ -36,11 +37,63 @@ class PrReviewFixesTest {
             firstLoad, "page-2", MemoPage(listOf(older), "page-3"),
         ).copy(destination = NavDestination.Tag("archive"))
 
-        val updated = filtered.withVerifiedConnection(server, user, firstPage, hasDraft = false)
+        val requested = mutableListOf<String?>()
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(filtered.memos) { cursor ->
+            requested += cursor
+            when (cursor) {
+                null -> MemoPage(listOf(added), "new-page-2")
+                "new-page-2" -> MemoPage(listOf(newest), "new-page-3")
+                "new-page-3" -> MemoPage(listOf(older), "new-page-4")
+                else -> error("Unexpected cursor: $cursor")
+            }
+        }
+        val updated = filtered.withVerifiedConnection(server, user, refreshed, hasDraft = false)
 
-        assertEquals(listOf(newest, older), updated.memos)
+        assertEquals(listOf(null, "new-page-2", "new-page-3"), requested)
+        assertEquals(listOf(added, newest, older), updated.memos)
         assertEquals(listOf(older), MemoFeedPagination.visibleMemos(updated, zone))
-        assertEquals("page-3", MemoFeedPagination.activeNextPageToken(updated))
+        assertEquals("new-page-4", MemoFeedPagination.activeNextPageToken(updated))
+    }
+
+    @Test
+    fun updatingTokenRefreshesTheLatestPageOfAnExhaustedTimeline() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val date = LocalDate.of(2026, 12, 7)
+        val original = memoOn("memos/original", date, zone, "Already loaded")
+        val added = memoOn("memos/added", date.plusDays(1), zone, "Note added on the web")
+        val server = "https://memos.example.com"
+        val user = Account("users/1", "Author")
+        val previous = MemolumeState().withVerifiedConnection(
+            server, user, MemoPage(listOf(original), null), hasDraft = false,
+        )
+
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(previous.memos) { cursor ->
+            assertNull(cursor)
+            MemoPage(listOf(added, original), null)
+        }
+        val updated = previous.withVerifiedConnection(server, user, refreshed, hasDraft = false)
+
+        assertEquals(listOf(added, original), updated.memos)
+        assertNull(updated.nextPageToken)
+    }
+
+    @Test
+    fun reloadingStopsAtTheFirstPagePastADeletedBoundary() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val date = LocalDate.of(2026, 12, 7)
+        val newest = memoOn("memos/newest", date, zone, "Latest note")
+        val deleted = memoOn("memos/deleted", date.minusDays(1), zone, "Deleted on the web")
+        val older = memoOn("memos/older", date.minusDays(2), zone, "Older note")
+
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(listOf(newest, deleted)) { cursor ->
+            when (cursor) {
+                null -> MemoPage(listOf(newest), "next")
+                "next" -> MemoPage(listOf(older), "remaining")
+                else -> error("Reload must stop once it passes the old boundary")
+            }
+        }
+
+        assertEquals(MemoPage(listOf(newest, older), "remaining"), refreshed)
     }
 
     @Test
