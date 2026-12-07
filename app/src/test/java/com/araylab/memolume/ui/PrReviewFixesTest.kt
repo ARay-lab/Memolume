@@ -56,6 +56,39 @@ class PrReviewFixesTest {
     }
 
     @Test
+    fun updatingTokenKeepsTheTagResultWhenTheOldestLoadedMemoIsPinned() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val date = LocalDate.of(2026, 12, 7)
+        val newest = memoOn("memos/newest", date, zone, "Latest note")
+        val tagged = memoOn("memos/tagged", date.minusDays(1), zone, "Tagged note")
+            .copy(tags = listOf("archive"))
+        val oldest = memoOn("memos/oldest", date.minusDays(2), zone, "Pinned on the web")
+        val pinned = oldest.copy(pinned = true)
+        val older = memoOn("memos/older", date.minusDays(3), zone, "Beyond the old timeline")
+        val server = "https://memos.example.com"
+        val user = Account("users/1", "Author")
+        val firstLoad = MemolumeState().withVerifiedConnection(
+            server, user, MemoPage(listOf(newest), "page-2"), hasDraft = false,
+        )
+        val filtered = MemoFeedPagination.applyTimelinePage(
+            firstLoad, "page-2", MemoPage(listOf(tagged, oldest), "page-3"),
+        ).copy(destination = NavDestination.Tag("archive"))
+
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(filtered.memos) { cursor ->
+            when (cursor) {
+                null -> MemoPage(listOf(pinned, newest), "fresh-page-2")
+                "fresh-page-2" -> MemoPage(listOf(tagged, older), "fresh-page-3")
+                else -> error("Unexpected cursor: $cursor")
+            }
+        }
+        val updated = filtered.withVerifiedConnection(server, user, refreshed, hasDraft = false)
+
+        assertEquals(listOf(pinned, newest, tagged, older), updated.memos)
+        assertEquals(listOf(tagged), MemoFeedPagination.visibleMemos(updated, zone))
+        assertEquals("fresh-page-3", MemoFeedPagination.activeNextPageToken(updated))
+    }
+
+    @Test
     fun updatingTokenRefreshesTheLatestPageOfAnExhaustedTimeline() = runBlocking {
         val zone = ZoneId.of("UTC")
         val date = LocalDate.of(2026, 12, 7)

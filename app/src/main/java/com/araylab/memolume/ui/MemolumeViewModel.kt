@@ -164,7 +164,10 @@ internal object MemoFeedPagination {
             val page = fetchPage(cursor)
             for (memo in page.memos) {
                 memos.putIfAbsent(memo.name, memo)
-                boundaryNames.remove(memo.name)
+                // A memo moved ahead of the old boundary cannot mark that position as reached.
+                if (boundary != null && order.compare(memo, boundary) == 0) {
+                    boundaryNames.remove(memo.name)
+                }
             }
             cursor = page.nextPageToken?.takeUnless { it in requestedCursors }
             val passedBoundary = boundary != null && page.memos.any { order.compare(it, boundary) > 0 }
