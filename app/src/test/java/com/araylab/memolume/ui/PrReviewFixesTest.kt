@@ -5,10 +5,13 @@ import com.araylab.memolume.data.Memo
 import com.araylab.memolume.data.MemoPage
 import com.araylab.memolume.data.MemoVisibility
 import com.araylab.memolume.data.MemosException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
@@ -72,6 +75,68 @@ class PrReviewFixesTest {
             """.trimIndent(),
             updated,
         )
+    }
+
+    @Test
+    fun uncheckedTaskWithCheckedMarkerInBodyTogglesLeadingCheckbox() {
+        val uncheckedWithBodyMarker = "- [ ] 文档里写着 [x]"
+        assertEquals("- [x] 文档里写着 [x]", toggleChecklistLineAt(uncheckedWithBodyMarker, 0))
+
+        val checkedWithBodyMarker = "- [x] 文档里写着 [ ]"
+        assertEquals("- [ ] 文档里写着 [ ]", toggleChecklistLineAt(checkedWithBodyMarker, 0))
+    }
+
+    @Test
+    fun rapidlySelectingTwoDatesUnderDelayedResponseCancelsFirstAndDisplaysSecond() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val day1 = LocalDate.of(2026, 12, 1)
+        val day2 = LocalDate.of(2026, 12, 2)
+        val day1Memo = memoOn("memos/d1", day1, zone, "Day 1 memo")
+        val day2Memo = memoOn("memos/d2", day2, zone, "Day 2 memo")
+
+        val day1Gate = CompletableDeferred<Unit>()
+        val day1Started = CompletableDeferred<Unit>()
+        var day1Cancelled = false
+        var state = MemolumeState(memos = emptyList())
+
+        val coordinator = DateSelectionCoordinator(
+            scope = this,
+            readState = { state },
+            writeState = { state = it },
+            loadDate = { date, snapshot ->
+                when (date) {
+                    day1 -> {
+                        day1Started.complete(Unit)
+                        try {
+                            day1Gate.await()
+                            DateLoadOutcome(snapshot.memos, snapshot.nextPageToken, listOf(day1Memo), null, true)
+                        } catch (error: kotlinx.coroutines.CancellationException) {
+                            day1Cancelled = true
+                            throw error
+                        }
+                    }
+                    day2 -> DateLoadOutcome(snapshot.memos, snapshot.nextPageToken, listOf(day2Memo), null, true)
+                    else -> null
+                }
+            },
+        )
+
+        coordinator.select(day1)
+        day1Started.await()
+        assertEquals(day1, state.selectedDate)
+        assertEquals(Operation.LoadDate, state.operation)
+
+        // Rapidly switch to day 2 before day 1 completes
+        coordinator.select(day2)
+        day1Gate.complete(Unit)
+        yield()
+        yield()
+
+        assertTrue(day1Cancelled)
+        assertEquals(day2, state.selectedDate)
+        assertNull(state.operation)
+        assertNull(state.failure)
+        assertEquals(listOf(day2Memo), MemoFeedPagination.visibleMemos(state, zone))
     }
 
     @Test

@@ -20,6 +20,7 @@ import com.araylab.memolume.data.Memo
 import com.araylab.memolume.data.MemosApi
 import com.araylab.memolume.data.MemosException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
@@ -173,6 +174,87 @@ internal object MemoFeedPagination {
     }
 }
 
+internal class DateSelectionCoordinator(
+    private val scope: CoroutineScope,
+    private val readState: () -> MemolumeState,
+    private val writeState: (MemolumeState) -> Unit,
+    private val loadDate: suspend (LocalDate, MemolumeState) -> DateLoadOutcome?,
+) {
+    private var activeJob: Job? = null
+    private var requestToken: Long = 0L
+
+    fun cancel() {
+        requestToken++
+        activeJob?.cancel()
+        activeJob = null
+        val current = readState()
+        if (current.operation == Operation.LoadDate) {
+            writeState(current.copy(operation = null))
+        }
+    }
+
+    fun select(date: LocalDate?) {
+        val current = readState()
+        val next = if (current.selectedDate == date) null else date
+        cancel()
+        val afterCancel = readState()
+        writeState(
+            afterCancel.copy(
+                destination = if (next != null) NavDestination.Timeline else afterCancel.destination,
+                selectedDate = next,
+                dateMemos = emptyList(),
+                dateNextPageToken = null,
+                dateFilterUsesServerQuery = false,
+                viewingMemoName = null,
+                failure = null,
+                failedOperation = null,
+                operation = if (next != null && afterCancel.operation == null) Operation.LoadDate else afterCancel.operation,
+            ),
+        )
+        if (next == null) return
+        val token = ++requestToken
+        activeJob = scope.launch {
+            try {
+                val snapshot = readState()
+                val outcome = loadDate(next, snapshot)
+                if (token == requestToken && outcome != null) {
+                    val latest = readState()
+                    if (latest.selectedDate == next) {
+                        writeState(
+                            latest.copy(
+                                memos = outcome.timelineMemos,
+                                nextPageToken = outcome.timelineNextToken,
+                                dateMemos = outcome.dateMemos,
+                                dateNextPageToken = outcome.dateNextToken,
+                                dateFilterUsesServerQuery = outcome.usedServerQuery,
+                            ),
+                        )
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (token == requestToken) {
+                    val latest = readState()
+                    writeState(
+                        latest.copy(
+                            failure = (error as? MemosException)?.failure ?: Failure.DeviceStorage,
+                            failedOperation = Operation.LoadDate,
+                        ),
+                    )
+                }
+            } finally {
+                if (token == requestToken) {
+                    val latest = readState()
+                    if (latest.operation == Operation.LoadDate) {
+                        writeState(latest.copy(operation = null))
+                    }
+                }
+            }
+        }
+    }
+}
+
 internal class MemolumeViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application
     private val store = ConnectionStore(application)
@@ -183,6 +265,13 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
 
     private var api: MemosApi? = null
     private var account: Account? = null
+
+    private val dateCoordinator = DateSelectionCoordinator(
+        scope = viewModelScope,
+        readState = { mutableState.value },
+        writeState = { mutableState.value = it },
+        loadDate = { date, snapshot -> loadDateOutcome(date, snapshot) },
+    )
 
     init {
         perform(Operation.Restore) {
@@ -223,13 +312,23 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     }
 
     fun refresh() {
+        dateCoordinator.cancel()
         val current = mutableState.value
         when {
             current.selectedDate != null -> {
                 val date = current.selectedDate
                 perform(Operation.Refresh) {
                     readMemos()
-                    loadDateMemos(date)
+                    val outcome = loadDateOutcome(date, mutableState.value)
+                    if (outcome != null && mutableState.value.selectedDate == date) {
+                        mutableState.value = mutableState.value.copy(
+                            memos = outcome.timelineMemos,
+                            nextPageToken = outcome.timelineNextToken,
+                            dateMemos = outcome.dateMemos,
+                            dateNextPageToken = outcome.dateNextToken,
+                            dateFilterUsesServerQuery = outcome.usedServerQuery,
+                        )
+                    }
                 }
             }
             current.destination == NavDestination.Explore -> perform(Operation.LoadExplore) { readExploreMemos() }
@@ -262,6 +361,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     }
 
     fun selectDestination(destination: NavDestination) {
+        dateCoordinator.cancel()
         val current = mutableState.value
         mutableState.value = current.copy(
             destination = destination,
@@ -281,21 +381,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     }
 
     fun selectDate(date: LocalDate?) {
-        val current = mutableState.value
-        val next = if (current.selectedDate == date) null else date
-        mutableState.value = current.copy(
-            destination = if (next != null) NavDestination.Timeline else current.destination,
-            selectedDate = next,
-            dateMemos = emptyList(),
-            dateNextPageToken = null,
-            dateFilterUsesServerQuery = false,
-            viewingMemoName = null,
-            failure = null,
-            failedOperation = null,
-        )
-        if (next != null) {
-            perform(Operation.LoadDate) { loadDateMemos(next) }
-        }
+        dateCoordinator.select(date)
     }
 
     fun setSearchQuery(query: String) {
@@ -354,11 +440,14 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         )
     }
 
-    fun disconnect() = perform(Operation.Disconnect) {
-        store.clear()
-        api = null
-        account = null
-        mutableState.value = MemolumeState()
+    fun disconnect() {
+        dateCoordinator.cancel()
+        perform(Operation.Disconnect) {
+            store.clear()
+            api = null
+            account = null
+            mutableState.value = MemolumeState()
+        }
     }
 
     fun openEditor(memoName: String? = null, quickAction: QuickAction = QuickAction.NONE) = perform(Operation.OpenEditor) {
@@ -655,28 +744,18 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         )
     }
 
-    private suspend fun loadDateMemos(date: LocalDate) {
-        val client = api ?: return
+    private suspend fun loadDateOutcome(date: LocalDate, snapshot: MemolumeState): DateLoadOutcome? {
+        val client = api ?: return null
         val user = account ?: client.account().also { account = it }
         val zone = ZoneId.systemDefault()
-        val current = mutableState.value
-        val outcome = MemoFeedPagination.loadDateWithFallback(
+        return MemoFeedPagination.loadDateWithFallback(
             date = date,
             zone = zone,
-            initialTimelineMemos = current.memos,
-            initialTimelineNextToken = current.nextPageToken,
+            initialTimelineMemos = snapshot.memos,
+            initialTimelineNextToken = snapshot.nextPageToken,
             fetchDatePage = { cursor -> client.listMemosByDate(user, date, zone, cursor) },
             fetchTimelinePage = { cursor -> client.listMemos(user, cursor, archived = false) },
         )
-        if (mutableState.value.selectedDate == date) {
-            mutableState.value = mutableState.value.copy(
-                memos = outcome.timelineMemos,
-                nextPageToken = outcome.timelineNextToken,
-                dateMemos = outcome.dateMemos,
-                dateNextPageToken = outcome.dateNextToken,
-                dateFilterUsesServerQuery = outcome.usedServerQuery,
-            )
-        }
     }
 
     private suspend fun readMoreDateMemos(date: LocalDate, cursor: String) {

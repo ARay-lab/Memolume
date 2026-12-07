@@ -859,10 +859,11 @@ internal fun toggleChecklistLineAt(content: String, lineIndex: Int): String? {
     val lines = content.split('\n').toMutableList()
     if (lineIndex !in lines.indices) return null
     val line = lines[lineIndex]
-    if (checklistLineRegex.matchEntire(line) == null) return null
-    val currentlyChecked = line.contains("[x]", ignoreCase = true)
-    val replacement = if (currentlyChecked) "[ ]" else "[x]"
-    lines[lineIndex] = line.replaceFirst(Regex("""\[[ xX]]"""), replacement)
+    val match = checklistLineRegex.matchEntire(line) ?: return null
+    val stateGroup = match.groups[2] ?: return null
+    val currentlyChecked = stateGroup.value.equals("x", ignoreCase = true)
+    val replacement = if (currentlyChecked) " " else "x"
+    lines[lineIndex] = line.replaceRange(stateGroup.range, replacement)
     return lines.joinToString("\n")
 }
 
