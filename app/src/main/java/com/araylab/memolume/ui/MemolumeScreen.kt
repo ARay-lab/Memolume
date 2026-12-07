@@ -61,11 +61,13 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -138,6 +140,7 @@ internal data class MemolumeActions(
     val onToggleArchive: (Memo) -> Unit = {},
     val onToggleChecklist: (Memo, String) -> Unit = { _, _ -> },
     val onCycleTheme: () -> Unit = {},
+    val onSetTheme: (ThemePreference) -> Unit = {},
     val onDisconnect: () -> Unit = {},
 )
 
@@ -176,6 +179,7 @@ internal fun MemolumeScreen(state: MemolumeState, model: MemolumeViewModel) {
             onToggleArchive = model::toggleArchive,
             onToggleChecklist = model::toggleChecklistItem,
             onCycleTheme = model::cycleThemePreference,
+            onSetTheme = model::setThemePreference,
             onDisconnect = model::disconnect,
         )
     }
@@ -297,23 +301,6 @@ internal fun MemolumeScreenContent(state: MemolumeState, actions: MemolumeAction
 @Composable
 private fun ConnectScreen(state: MemolumeState, connect: (String, String) -> Unit) {
     val palette = LocalMemolumePalette.current
-    var server by rememberSaveable { mutableStateOf("") }
-    var token by remember { mutableStateOf("") }
-    var showToken by remember { mutableStateOf(false) }
-    var edited by remember { mutableStateOf(false) }
-    val connecting = state.operation == Operation.Connect
-    val canConnect = !connecting && server.isNotBlank() && token.isNotBlank()
-    val failure = state.failure.takeUnless { edited }
-    val focus = LocalFocusManager.current
-    val submit = {
-        if (canConnect) {
-            edited = false
-            showToken = false
-            focus.clearFocus()
-            connect(server, token)
-        }
-    }
-
     Column(
         modifier = Modifier
             .widthIn(max = 460.dp)
@@ -356,68 +343,104 @@ private fun ConnectScreen(state: MemolumeState, connect: (String, String) -> Uni
                 style = MaterialTheme.typography.bodyMedium,
                 color = palette.inkSecondary,
             )
-            OutlinedTextField(
-                value = server,
-                onValueChange = {
-                    server = it
-                    edited = true
-                },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !connecting,
-                shape = RoundedCornerShape(14.dp),
-                label = { Text(stringResource(R.string.server_address)) },
-                placeholder = { Text(stringResource(R.string.server_example)) },
-                singleLine = true,
-                isError = failure == Failure.InvalidAddress,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = palette.accent,
-                    unfocusedBorderColor = palette.cardBorder,
+            ConnectionForm(state, connect = connect)
+        }
+    }
+}
+
+@Composable
+internal fun ConnectionForm(
+    state: MemolumeState,
+    initialServer: String = "",
+    editing: Boolean = false,
+    connect: (String, String) -> Unit,
+) {
+    val palette = LocalMemolumePalette.current
+    var server by rememberSaveable { mutableStateOf(initialServer) }
+    var token by remember { mutableStateOf("") }
+    var showToken by remember { mutableStateOf(false) }
+    var edited by rememberSaveable { mutableStateOf(editing) }
+    val connecting = state.operation == Operation.Connect
+    val canConnect = state.operation == null && server.isNotBlank() && token.isNotBlank()
+    val failure = state.failure.takeUnless { edited || (editing && state.failedOperation != Operation.Connect) }
+    val focus = LocalFocusManager.current
+    val submit = {
+        if (canConnect) {
+            edited = false
+            showToken = false
+            focus.clearFocus()
+            connect(server, token)
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        OutlinedTextField(
+            value = server,
+            onValueChange = {
+                server = it
+                edited = true
+            },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = state.operation == null,
+            shape = RoundedCornerShape(14.dp),
+            label = { Text(stringResource(R.string.server_address)) },
+            placeholder = { Text(stringResource(R.string.server_example)) },
+            singleLine = true,
+            isError = failure == Failure.InvalidAddress,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = palette.accent,
+                unfocusedBorderColor = palette.cardBorder,
+            ),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+        )
+        OutlinedTextField(
+            value = token,
+            onValueChange = {
+                token = it
+                edited = true
+            },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = state.operation == null,
+            shape = RoundedCornerShape(14.dp),
+            label = { Text(stringResource(R.string.access_token)) },
+            singleLine = true,
+            isError = failure == Failure.InvalidToken || failure == Failure.Unauthorized,
+            visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = palette.accent,
+                unfocusedBorderColor = palette.cardBorder,
+            ),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Password,
+                autoCorrectEnabled = false,
+                imeAction = ImeAction.Done,
+            ),
+            keyboardActions = KeyboardActions(onDone = { submit() }),
+            trailingIcon = {
+                TextButton(onClick = { showToken = !showToken }, enabled = state.operation == null) {
+                    Text(stringResource(if (showToken) R.string.hide_token else R.string.show_token))
+                }
+            },
+            supportingText = { Text(stringResource(R.string.token_help)) },
+        )
+        failure?.let { ErrorText(it) }
+        Button(
+            onClick = submit,
+            enabled = canConnect,
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) {
+            Text(
+                text = stringResource(
+                    when {
+                        connecting -> R.string.connecting
+                        editing -> R.string.save_connection
+                        else -> R.string.connect
+                    },
                 ),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+                fontWeight = FontWeight.SemiBold,
             )
-            OutlinedTextField(
-                value = token,
-                onValueChange = {
-                    token = it
-                    edited = true
-                },
-                modifier = Modifier.fillMaxWidth(),
-                enabled = !connecting,
-                shape = RoundedCornerShape(14.dp),
-                label = { Text(stringResource(R.string.access_token)) },
-                singleLine = true,
-                isError = failure == Failure.InvalidToken || failure == Failure.Unauthorized,
-                visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = palette.accent,
-                    unfocusedBorderColor = palette.cardBorder,
-                ),
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Password,
-                    autoCorrectEnabled = false,
-                    imeAction = ImeAction.Done,
-                ),
-                keyboardActions = KeyboardActions(onDone = { submit() }),
-                trailingIcon = {
-                    TextButton(onClick = { showToken = !showToken }, enabled = !connecting) {
-                        Text(stringResource(if (showToken) R.string.hide_token else R.string.show_token))
-                    }
-                },
-                supportingText = { Text(stringResource(R.string.token_help)) },
-            )
-            failure?.let { ErrorText(it) }
-            Button(
-                onClick = submit,
-                enabled = canConnect,
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent),
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-            ) {
-                Text(
-                    text = stringResource(if (connecting) R.string.connecting else R.string.connect),
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
         }
     }
 }
@@ -433,32 +456,13 @@ private fun MainWorkspace(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var showConnection by rememberSaveable { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     val busy = state.operation != null
     val isResources = state.destination == NavDestination.Resources
 
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        drawerContent = {
-            MemolumeSidebarSheet(
-                state = state,
-                onSelectDestination = { dest ->
-                    scope.launch { drawerState.close() }
-                    actions.onSelectDestination(dest)
-                },
-                onSelectDate = { date ->
-                    scope.launch { drawerState.close() }
-                    actions.onSelectDate(date)
-                },
-                onLoadMore = actions.onLoadMore,
-                onOpenConnection = {
-                    scope.launch { drawerState.close() }
-                    showConnection = true
-                },
-                onCycleTheme = actions.onCycleTheme,
-            )
-        },
-    ) {
+    val workspaceState = key(state.server, state.accountName) { rememberSaveableStateHolder() }
+    val workspaceContent: @Composable () -> Unit = {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -481,7 +485,7 @@ private fun MainWorkspace(
                     ) {
                         GlassIconButton(
                             icon = MemolumeIcons.Menu,
-                            contentDescription = null,
+                            contentDescription = stringResource(R.string.open_navigation),
                             palette = palette,
                             onClick = { scope.launch { drawerState.open() } },
                         )
@@ -631,6 +635,42 @@ private fun MainWorkspace(
                     )
                 }
             }
+        }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = !showSettings,
+        drawerContent = {
+            MemolumeSidebarSheet(
+                state = state,
+                onSelectDestination = { dest ->
+                    scope.launch { drawerState.close() }
+                    actions.onSelectDestination(dest)
+                },
+                onSelectDate = { date ->
+                    scope.launch { drawerState.close() }
+                    actions.onSelectDate(date)
+                },
+                onLoadMore = actions.onLoadMore,
+                onOpenConnection = {
+                    scope.launch { drawerState.close() }
+                    showConnection = true
+                },
+                onCycleTheme = actions.onCycleTheme,
+                onOpenSettings = {
+                    scope.launch {
+                        drawerState.close()
+                        showSettings = true
+                    }
+                },
+            )
+        },
+    ) {
+        if (showSettings) {
+            SettingsScreen(state, actions, onBack = { showSettings = false })
+        } else {
+            workspaceState.SaveableStateProvider("workspace", workspaceContent)
         }
     }
 

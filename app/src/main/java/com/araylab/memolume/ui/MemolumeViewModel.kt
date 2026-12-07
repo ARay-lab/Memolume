@@ -416,7 +416,13 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         store.save(connection, verifiedAccount)
         api = client
         account = verifiedAccount
-        mutableState.value = mutableState.value.copy(
+        val current = mutableState.value
+        val workspace = if (current.server == connection.server && current.accountName == verifiedAccount.name) {
+            current
+        } else {
+            MemolumeState(themePreference = current.themePreference, operation = current.operation)
+        }
+        mutableState.value = workspace.copy(
             server = connection.server,
             account = verifiedAccount.label,
             accountName = verifiedAccount.name,
@@ -521,7 +527,11 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             ThemePreference.LIGHT -> ThemePreference.DARK
             ThemePreference.DARK -> ThemePreference.SYSTEM
         }
-        mutableState.value = mutableState.value.copy(themePreference = next)
+        setThemePreference(next)
+    }
+
+    fun setThemePreference(preference: ThemePreference) {
+        mutableState.value = mutableState.value.copy(themePreference = preference)
     }
 
     fun togglePin(memo: Memo) = perform(Operation.UpdateMemoMeta) {
@@ -578,7 +588,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             store.clear()
             api = null
             account = null
-            mutableState.value = MemolumeState()
+            mutableState.value = MemolumeState(themePreference = mutableState.value.themePreference)
         }
     }
 
