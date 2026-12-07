@@ -23,8 +23,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         setContent {
-            MemolumeTheme {
-                MemolumeScreen(viewModel.state.collectAsStateWithLifecycle().value, viewModel)
+            val state = viewModel.state.collectAsStateWithLifecycle().value
+            MemolumeTheme(preference = state.themePreference) {
+                MemolumeScreen(state, viewModel)
             }
         }
     }

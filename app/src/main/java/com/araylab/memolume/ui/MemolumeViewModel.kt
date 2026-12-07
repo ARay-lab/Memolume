@@ -29,19 +29,46 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.time.LocalDate
 
-internal enum class Operation { Restore, Connect, Refresh, More, Disconnect, OpenEditor, CloseEditor, SaveMemo, AddAttachment, OpenAttachment, DeleteMemo }
+internal enum class Operation {
+    Restore, Connect, Refresh, More, Disconnect, OpenEditor, CloseEditor, SaveMemo,
+    AddAttachment, OpenAttachment, DeleteMemo, LoadExplore, LoadArchived, UpdateMemoMeta,
+}
+
+internal enum class ThemePreference { SYSTEM, LIGHT, DARK }
+
+internal enum class QuickAction { NONE, IMAGE, AUDIO }
+
+internal sealed interface NavDestination {
+    data object Timeline : NavDestination
+    data object Explore : NavDestination
+    data object Resources : NavDestination
+    data object Archived : NavDestination
+    data class Tag(val tag: String) : NavDestination
+}
 
 internal data class MemolumeState(
     val server: String? = null,
     val account: String? = null,
+    val accountName: String? = null,
     val memos: List<Memo> = emptyList(),
     val nextPageToken: String? = null,
+    val exploreMemos: List<Memo> = emptyList(),
+    val exploreNextPageToken: String? = null,
+    val archivedMemos: List<Memo> = emptyList(),
+    val archivedNextPageToken: String? = null,
+    val destination: NavDestination = NavDestination.Timeline,
+    val selectedDate: LocalDate? = null,
+    val searchQuery: String = "",
+    val viewingMemoName: String? = null,
+    val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val operation: Operation? = null,
     val failedOperation: Operation? = null,
     val failure: Failure? = null,
     val editor: Draft? = null,
     val editorRevision: Int = 0,
+    val pendingQuickAction: QuickAction = QuickAction.NONE,
     val hasDraft: Boolean = false,
     val savedMemo: Boolean = false,
     val deletedMemo: Boolean = false,
@@ -70,6 +97,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             account = user
             mutableState.value = mutableState.value.copy(
                 account = user.label,
+                accountName = user.name,
                 hasDraft = drafts.exists(connection.server, user),
             )
             readMemos()
@@ -88,17 +116,117 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         mutableState.value = mutableState.value.copy(
             server = connection.server,
             account = verifiedAccount.label,
+            accountName = verifiedAccount.name,
             memos = page.memos.distinctBy(Memo::name),
             nextPageToken = page.nextPageToken,
             hasDraft = drafts.exists(connection.server, verifiedAccount),
         )
     }
 
-    fun refresh() = perform(Operation.Refresh) { readMemos() }
+    fun refresh() {
+        when (mutableState.value.destination) {
+            NavDestination.Explore -> perform(Operation.LoadExplore) { readExploreMemos() }
+            NavDestination.Archived -> perform(Operation.LoadArchived) { readArchivedMemos() }
+            else -> perform(Operation.Refresh) { readMemos() }
+        }
+    }
 
     fun loadMore() {
-        val cursor = mutableState.value.nextPageToken ?: return
-        perform(Operation.More) { readMemos(cursor) }
+        val state = mutableState.value
+        when (state.destination) {
+            NavDestination.Explore -> {
+                val cursor = state.exploreNextPageToken ?: return
+                perform(Operation.More) { readExploreMemos(cursor) }
+            }
+            NavDestination.Archived -> {
+                val cursor = state.archivedNextPageToken ?: return
+                perform(Operation.More) { readArchivedMemos(cursor) }
+            }
+            else -> {
+                val cursor = state.nextPageToken ?: return
+                perform(Operation.More) { readMemos(cursor) }
+            }
+        }
+    }
+
+    fun selectDestination(destination: NavDestination) {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            destination = destination,
+            selectedDate = null,
+            viewingMemoName = null,
+            failure = null,
+            failedOperation = null,
+        )
+        if (destination == NavDestination.Explore && current.exploreMemos.isEmpty()) {
+            perform(Operation.LoadExplore) { readExploreMemos() }
+        } else if (destination == NavDestination.Archived && current.archivedMemos.isEmpty()) {
+            perform(Operation.LoadArchived) { readArchivedMemos() }
+        }
+    }
+
+    fun selectDate(date: LocalDate?) {
+        val current = mutableState.value
+        val next = if (current.selectedDate == date) null else date
+        mutableState.value = current.copy(
+            destination = if (next != null) NavDestination.Timeline else current.destination,
+            selectedDate = next,
+            viewingMemoName = null,
+        )
+    }
+
+    fun setSearchQuery(query: String) {
+        mutableState.value = mutableState.value.copy(searchQuery = query)
+    }
+
+    fun openMemoDetail(memoName: String?) {
+        mutableState.value = mutableState.value.copy(viewingMemoName = memoName)
+    }
+
+    fun cycleThemePreference() {
+        val next = when (mutableState.value.themePreference) {
+            ThemePreference.SYSTEM -> ThemePreference.LIGHT
+            ThemePreference.LIGHT -> ThemePreference.DARK
+            ThemePreference.DARK -> ThemePreference.SYSTEM
+        }
+        mutableState.value = mutableState.value.copy(themePreference = next)
+    }
+
+    fun togglePin(memo: Memo) = perform(Operation.UpdateMemoMeta) {
+        val client = api ?: return@perform
+        val updated = client.updateMemoState(memo.name, pinned = !memo.pinned)
+        replaceMemoInLists(updated)
+    }
+
+    fun toggleArchive(memo: Memo) = perform(Operation.UpdateMemoMeta) {
+        val client = api ?: return@perform
+        val targetArchived = !memo.archived
+        client.updateMemoState(memo.name, archived = targetArchived)
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            memos = current.memos.filterNot { it.name == memo.name },
+            archivedMemos = current.archivedMemos.filterNot { it.name == memo.name },
+            viewingMemoName = if (current.viewingMemoName == memo.name) null else current.viewingMemoName,
+        )
+        if (targetArchived) readArchivedMemos() else readMemos()
+    }
+
+    fun toggleChecklistItem(memo: Memo, updatedContent: String) = perform(Operation.UpdateMemoMeta) {
+        val client = api ?: return@perform
+        val user = account ?: return@perform
+        if (memo.creator.isNotBlank() && memo.creator != user.name) return@perform
+        val updated = client.updateMemoContent(memo.name, updatedContent)
+        replaceMemoInLists(updated)
+    }
+
+    private fun replaceMemoInLists(updated: Memo) {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            memos = current.memos.map { if (it.name == updated.name) updated else it }
+                .sortedWith(compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }),
+            archivedMemos = current.archivedMemos.map { if (it.name == updated.name) updated else it },
+            exploreMemos = current.exploreMemos.map { if (it.name == updated.name) updated else it },
+        )
     }
 
     fun disconnect() = perform(Operation.Disconnect) {
@@ -108,18 +236,30 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         mutableState.value = MemolumeState()
     }
 
-    fun openEditor(memoName: String? = null) = perform(Operation.OpenEditor) {
+    fun openEditor(memoName: String? = null, quickAction: QuickAction = QuickAction.NONE) = perform(Operation.OpenEditor) {
         val server = mutableState.value.server ?: return@perform
         val user = account ?: return@perform
         val client = api ?: return@perform
         val saved = drafts.load(server, user, memoName)
         val draft = saved ?: if (memoName == null) Draft() else Draft.fromMemo(client.getOwnMemo(user, memoName))
-        mutableState.value = mutableState.value.copy(editor = draft, savedMemo = false, deletedMemo = false)
+        mutableState.value = mutableState.value.copy(
+            editor = draft,
+            pendingQuickAction = quickAction,
+            savedMemo = false,
+            deletedMemo = false,
+        )
+    }
+
+    fun consumeQuickAction() {
+        if (mutableState.value.pendingQuickAction != QuickAction.NONE) {
+            mutableState.value = mutableState.value.copy(pendingQuickAction = QuickAction.NONE)
+        }
     }
 
     fun deleteMemo(name: String) = perform(Operation.DeleteMemo) {
         val current = mutableState.value
-        if (current.memos.none { it.name == name }) return@perform
+        val inArchived = current.archivedMemos.any { it.name == name }
+        if (current.memos.none { it.name == name } && !inArchived) return@perform
         val server = current.server ?: return@perform
         val user = account ?: return@perform
         val client = api ?: return@perform
@@ -127,13 +267,15 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         client.deleteMemo(name)
         mutableState.value = current.copy(
             memos = current.memos.filterNot { it.name == name },
+            archivedMemos = current.archivedMemos.filterNot { it.name == name },
+            viewingMemoName = if (current.viewingMemoName == name) null else current.viewingMemoName,
             nextPageToken = null,
             savedMemo = false,
             deletedMemo = true,
         )
         drafts.save(server, user, null, memoName = name)
         if (draft != null) drafts.clearAttachments(draft)
-        readMemos()
+        if (inArchived) readArchivedMemos() else readMemos()
     }
 
     fun updateDraft(content: String) = editDraft { it.copy(content = content) }
@@ -221,6 +363,23 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             shared.delete()
             if (error is CancellationException) throw error
             throw MemosException(Failure.AttachmentRejected)
+        }
+    }
+
+    suspend fun draftThumbnail(draft: Draft, attachment: DraftAttachment) = withContext(Dispatchers.IO) {
+        if (!attachment.mimeType.startsWith("image/")) return@withContext null
+        if (attachment.local) {
+            val file = drafts.attachmentFile(draft, attachment)
+            if (!file.exists()) return@withContext null
+            runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                var sample = 1
+                while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 240) sample *= 2
+                BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+            }.getOrNull()
+        } else {
+            thumbnail(MemoAttachment(attachment.resourceName, attachment.filename, attachment.mimeType))
         }
     }
 
@@ -336,13 +495,37 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     private suspend fun readMemos(cursor: String? = null) {
         val client = api ?: return
         val user = account ?: client.account().also { account = it }
-        val page = client.listMemos(user, cursor)
+        val page = client.listMemos(user, cursor, archived = false)
         val current = mutableState.value
         val original = if (cursor == null) emptyList() else current.memos
         mutableState.value = current.copy(
             account = user.label,
+            accountName = user.name,
             memos = (original + page.memos).distinctBy(Memo::name),
             nextPageToken = page.nextPageToken?.takeUnless { it == cursor },
+        )
+    }
+
+    private suspend fun readExploreMemos(cursor: String? = null) {
+        val client = api ?: return
+        val page = client.listExploreMemos(cursor)
+        val current = mutableState.value
+        val original = if (cursor == null) emptyList() else current.exploreMemos
+        mutableState.value = current.copy(
+            exploreMemos = (original + page.memos).distinctBy(Memo::name),
+            exploreNextPageToken = page.nextPageToken?.takeUnless { it == cursor },
+        )
+    }
+
+    private suspend fun readArchivedMemos(cursor: String? = null) {
+        val client = api ?: return
+        val user = account ?: client.account().also { account = it }
+        val page = client.listMemos(user, cursor, archived = true)
+        val current = mutableState.value
+        val original = if (cursor == null) emptyList() else current.archivedMemos
+        mutableState.value = current.copy(
+            archivedMemos = (original + page.memos).distinctBy(Memo::name),
+            archivedNextPageToken = page.nextPageToken?.takeUnless { it == cursor },
         )
     }
 
