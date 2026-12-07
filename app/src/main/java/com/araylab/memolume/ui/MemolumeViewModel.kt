@@ -14,6 +14,7 @@ import com.araylab.memolume.data.DraftStore
 import com.araylab.memolume.data.DraftAttachment
 import com.araylab.memolume.data.MemoAttachment
 import com.araylab.memolume.data.MemoLocation
+import com.araylab.memolume.data.MemoPage
 import com.araylab.memolume.data.MemoVisibility
 import com.araylab.memolume.data.Failure
 import com.araylab.memolume.data.Memo
@@ -61,6 +62,7 @@ internal data class MemolumeState(
     val dateFilterUsesServerQuery: Boolean = false,
     val exploreMemos: List<Memo> = emptyList(),
     val exploreNextPageToken: String? = null,
+    val exploreNeedsRefresh: Boolean = false,
     val archivedMemos: List<Memo> = emptyList(),
     val archivedNextPageToken: String? = null,
     val destination: NavDestination = NavDestination.Timeline,
@@ -78,6 +80,9 @@ internal data class MemolumeState(
     val savedMemo: Boolean = false,
     val deletedMemo: Boolean = false,
 ) {
+    val shouldLoadExploreOnEntry: Boolean get() = exploreNeedsRefresh || exploreMemos.isEmpty()
+    val canEnterExplore: Boolean get() = !shouldLoadExploreOnEntry || operation == null || operation == Operation.LoadDate
+
     fun moveMemoAfterArchiveChange(memo: Memo): MemolumeState {
         val order = compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }
         fun List<Memo>.moveHere(include: Boolean): List<Memo> {
@@ -85,6 +90,8 @@ internal data class MemolumeState(
             return if (include) (remaining + memo).sortedWith(order) else remaining
         }
 
+        val exploreChanged = exploreMemos.any { it.name == memo.name } ||
+            (memo.visibility == MemoVisibility.PUBLIC && (exploreMemos.isNotEmpty() || exploreNextPageToken != null))
         return copy(
             memos = memos.moveHere(!memo.archived),
             archivedMemos = archivedMemos.moveHere(memo.archived),
@@ -97,7 +104,8 @@ internal data class MemolumeState(
             nextPageToken = null,
             archivedNextPageToken = null,
             dateNextPageToken = null,
-            exploreNextPageToken = if (exploreMemos.any { it.name == memo.name }) null else exploreNextPageToken,
+            exploreNextPageToken = exploreNextPageToken.takeUnless { exploreChanged },
+            exploreNeedsRefresh = exploreNeedsRefresh || exploreChanged,
         )
     }
 }
@@ -146,6 +154,15 @@ internal object MemoFeedPagination {
     }
 
     fun shouldShowLoadMore(state: MemolumeState): Boolean = activeNextPageToken(state) != null
+
+    fun applyExplorePage(current: MemolumeState, requestedCursor: String?, page: MemoPage): MemolumeState {
+        val original = if (requestedCursor == null) emptyList() else current.exploreMemos
+        return current.copy(
+            exploreMemos = (original + page.memos).distinctBy(Memo::name),
+            exploreNextPageToken = resolveNextToken(current.exploreNextPageToken, requestedCursor, page.nextPageToken),
+            exploreNeedsRefresh = current.exploreNeedsRefresh && requestedCursor != null,
+        )
+    }
 
     suspend fun loadDateWithFallback(
         date: LocalDate,
@@ -450,7 +467,9 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     }
 
     fun selectDestination(destination: NavDestination) {
-        if (destination == NavDestination.Archived && mutableState.value.operation != null) return
+        val beforeNavigation = mutableState.value
+        if (destination == NavDestination.Archived && beforeNavigation.operation != null) return
+        if (destination == NavDestination.Explore && !beforeNavigation.canEnterExplore) return
         dateCoordinator.cancel()
         val current = mutableState.value
         mutableState.value = current.copy(
@@ -463,7 +482,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             failure = null,
             failedOperation = null,
         )
-        if (destination == NavDestination.Explore && current.exploreMemos.isEmpty()) {
+        if (destination == NavDestination.Explore && current.shouldLoadExploreOnEntry) {
             perform(Operation.LoadExplore) { readExploreMemos() }
         } else if (destination == NavDestination.Archived) {
             perform(Operation.LoadArchived) { readArchivedMemos() }
@@ -826,16 +845,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     private suspend fun readExploreMemos(cursor: String? = null) {
         val client = api ?: return
         val page = client.listExploreMemos(cursor)
-        val current = mutableState.value
-        val original = if (cursor == null) emptyList() else current.exploreMemos
-        mutableState.value = current.copy(
-            exploreMemos = (original + page.memos).distinctBy(Memo::name),
-            exploreNextPageToken = MemoFeedPagination.resolveNextToken(
-                current.exploreNextPageToken,
-                cursor,
-                page.nextPageToken,
-            ),
-        )
+        mutableState.value = MemoFeedPagination.applyExplorePage(mutableState.value, cursor, page)
     }
 
     private suspend fun readArchivedMemos(cursor: String? = null) {

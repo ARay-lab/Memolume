@@ -161,6 +161,7 @@ internal fun MemolumeSidebarSheet(
                         count = null,
                         selected = state.destination == NavDestination.Explore,
                         palette = palette,
+                        enabled = state.canEnterExplore,
                         onClick = { onSelectDestination(NavDestination.Explore) },
                     )
                     SidebarNavItem(
