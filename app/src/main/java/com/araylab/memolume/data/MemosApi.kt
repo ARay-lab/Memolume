@@ -36,6 +36,12 @@ internal data class Memo(
     val fields get() = MemoFields(content, visibility, attachments.map(MemoAttachment::name), linkedMemos, location)
 }
 internal data class MemoPage(val memos: List<Memo>, val nextPageToken: String?)
+internal data class AttachmentPage(val attachments: List<MemoAttachment>, val nextPageToken: String?) {
+    fun append(page: AttachmentPage): AttachmentPage = AttachmentPage(
+        attachments = (attachments + page.attachments).distinctBy(MemoAttachment::name),
+        nextPageToken = page.nextPageToken?.takeUnless { it == nextPageToken },
+    )
+}
 
 internal enum class Failure {
     InvalidAddress, InvalidToken, Unauthorized, Forbidden, UnsupportedServer,
@@ -69,6 +75,26 @@ internal class MemosApi(private val connection: Connection) {
         if (!userPattern.matches(name)) throw MemosException(Failure.UnsupportedServer)
         val label = user.text("displayName").ifBlank { user.text("username") }
         return Account(name, label.ifBlank { name.substringAfter('/') })
+    }
+
+    suspend fun listAttachments(account: Account, pageToken: String?): AttachmentPage {
+        val query = buildString {
+            append("pageSize=30&filter=").append(encode("creator == \"${account.name}\""))
+            if (pageToken != null) append("&pageToken=").append(encode(pageToken))
+        }
+        val response = get("/api/attachments?$query")
+        if (!response.isNull("attachments") && response.optJSONArray("attachments") == null) {
+            throw MemosException(Failure.UnsupportedServer)
+        }
+        val attachments = try {
+            response.objects("attachments").mapNotNull(::decodeAttachment)
+        } catch (_: JSONException) {
+            throw MemosException(Failure.UnsupportedServer)
+        }
+        return AttachmentPage(
+            attachments.distinctBy(MemoAttachment::name),
+            response.text("nextPageToken").ifBlank { null },
+        )
     }
 
     suspend fun listMemos(
@@ -367,11 +393,15 @@ internal class MemosApi(private val connection: Connection) {
         return memo
     }
 
+    private fun decodeAttachment(response: JSONObject): MemoAttachment? {
+        val name = response.text("name")
+        if (!attachmentResource.matches(name)) return null
+        return MemoAttachment(name, response.text("filename"), response.text("type"))
+    }
+
     private fun decodeMemo(response: JSONObject, creatorLabel: String = ""): Memo {
         val timestamp = runCatching { Instant.parse(response.text("createTime")) }.getOrNull()
-        val attachments = response.objects("attachments").map {
-            MemoAttachment(it.text("name"), it.text("filename"), it.text("type"))
-        }.filter { attachmentResource.matches(it.name) }
+        val attachments = response.objects("attachments").mapNotNull(::decodeAttachment)
         val name = response.text("name")
         val content = response.text("content")
         val creator = response.text("creator")

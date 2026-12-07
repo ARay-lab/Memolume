@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -111,6 +112,8 @@ internal data class MemolumeActions(
     val onConnect: (String, String) -> Unit = { _, _ -> },
     val onRefresh: () -> Unit = {},
     val onLoadMore: () -> Unit = {},
+    val onRefreshAttachments: () -> Unit = {},
+    val onLoadMoreAttachments: () -> Unit = {},
     val onSelectDestination: (NavDestination) -> Unit = {},
     val onSelectDate: (LocalDate?) -> Unit = {},
     val onSearchQuery: (String) -> Unit = {},
@@ -147,6 +150,8 @@ internal fun MemolumeScreen(state: MemolumeState, model: MemolumeViewModel) {
             onConnect = model::connect,
             onRefresh = model::refresh,
             onLoadMore = model::loadMore,
+            onRefreshAttachments = model::refreshAttachments,
+            onLoadMoreAttachments = model::loadMoreAttachments,
             onSelectDestination = model::selectDestination,
             onSelectDate = model::selectDate,
             onSearchQuery = model::setSearchQuery,
@@ -430,6 +435,7 @@ private fun MainWorkspace(
     var showConnection by rememberSaveable { mutableStateOf(false) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     val busy = state.operation != null
+    val isResources = state.destination == NavDestination.Resources
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -510,23 +516,25 @@ private fun MainWorkspace(
                                 )
                             }
                         }
-                        GlassIconButton(
-                            icon = if (searchOpen) MemolumeIcons.Close else MemolumeIcons.Search,
-                            contentDescription = stringResource(R.string.search_memos),
-                            palette = palette,
-                            onClick = {
-                                if (searchOpen) {
-                                    searchOpen = false
-                                    actions.onSearchQuery("")
-                                } else {
-                                    searchOpen = true
-                                }
-                            },
-                        )
+                        if (!isResources) {
+                            GlassIconButton(
+                                icon = if (searchOpen) MemolumeIcons.Close else MemolumeIcons.Search,
+                                contentDescription = stringResource(R.string.search_memos),
+                                palette = palette,
+                                onClick = {
+                                    if (searchOpen) {
+                                        searchOpen = false
+                                        actions.onSearchQuery("")
+                                    } else {
+                                        searchOpen = true
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
 
-                AnimatedVisibility(visible = searchOpen) {
+                AnimatedVisibility(visible = searchOpen && !isResources) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -566,7 +574,7 @@ private fun MainWorkspace(
 
                 when (state.destination) {
                     NavDestination.Resources -> {
-                        ResourcesGallery(state.memos, actions, busy, Modifier.weight(1f))
+                        ResourcesGallery(state, actions, busy, Modifier.weight(1f))
                     }
                     else -> {
                         MemoFeedList(
@@ -1209,73 +1217,124 @@ private fun MemoDetailScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ResourcesGallery(
-    memos: List<Memo>,
+    state: MemolumeState,
     actions: MemolumeActions,
     busy: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalMemolumePalette.current
-    val attachments = remember(memos) {
-        memos.flatMap { it.attachments }.distinctBy(MemoAttachment::name)
-    }
+    val page = state.attachmentPage
+    val attachments = page?.attachments.orEmpty()
+    val refreshing = state.operation == Operation.LoadAttachments
+    val refreshFailed = state.failedOperation == Operation.LoadAttachments
+    val moreFailed = state.failedOperation == Operation.MoreAttachments
 
-    if (attachments.isEmpty()) {
-        Box(modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.TopStart) {
-            Text(stringResource(R.string.empty_resources), style = MaterialTheme.typography.bodyLarge, color = palette.inkSecondary)
-        }
-        return
-    }
-
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(2),
+    PullToRefreshBox(
+        isRefreshing = refreshing,
+        onRefresh = actions.onRefreshAttachments,
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        items(attachments, key = { it.name }) { item ->
-            val shape = RoundedCornerShape(18.dp)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(shape)
-                    .background(palette.card)
-                    .border(1.dp, palette.cardBorder, shape)
-                    .clickable(enabled = !busy) { actions.onOpenAttachment(item) },
-            ) {
-                if (item.mimeType.startsWith("image/")) {
-                    AttachmentImage(
-                        attachment = item,
-                        actions = actions,
-                        busy = busy,
-                        modifier = Modifier.fillMaxWidth().aspectRatio(1.25f),
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(1.25f)
-                            .background(palette.cardSoft),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (item.mimeType.startsWith("audio/")) MemolumeIcons.Mic else MemolumeIcons.Attachment,
-                            contentDescription = null,
-                            tint = palette.accentText,
-                            modifier = Modifier.size(26.dp),
-                        )
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (state.failure != null && !moreFailed) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column {
+                        ErrorText(state.failure)
+                        if (refreshFailed) {
+                            TextButton(onClick = actions.onRefreshAttachments, enabled = !busy) {
+                                Text(stringResource(R.string.retry))
+                            }
+                        }
                     }
                 }
-                Text(
-                    text = item.filename.ifBlank { item.name.substringAfter('/') },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.inkSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
-                )
+            }
+
+            if (page != null && attachments.isEmpty() && page.nextPageToken == null &&
+                !refreshing && state.failure == null
+            ) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Text(
+                        stringResource(R.string.empty_resources),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = palette.inkSecondary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 20.dp),
+                    )
+                }
+            }
+
+            items(attachments, key = { it.name }) { item ->
+                val shape = RoundedCornerShape(18.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .background(palette.card)
+                        .border(1.dp, palette.cardBorder, shape)
+                        .clickable(enabled = !busy) { actions.onOpenAttachment(item) },
+                ) {
+                    if (item.mimeType.startsWith("image/")) {
+                        AttachmentImage(
+                            attachment = item,
+                            actions = actions,
+                            busy = busy,
+                            modifier = Modifier.fillMaxWidth().aspectRatio(1.25f),
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1.25f)
+                                .background(palette.cardSoft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (item.mimeType.startsWith("audio/")) MemolumeIcons.Mic else MemolumeIcons.Attachment,
+                                contentDescription = null,
+                                tint = palette.accentText,
+                                modifier = Modifier.size(26.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = item.filename.ifBlank { item.name.substringAfter('/') },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.inkSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                    )
+                }
+            }
+
+            if (page?.nextPageToken != null && !refreshFailed) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        if (moreFailed) state.failure?.let { ErrorText(it) }
+                        TextButton(onClick = actions.onLoadMoreAttachments, enabled = !busy) {
+                            Text(
+                                text = stringResource(
+                                    when {
+                                        state.operation == Operation.MoreAttachments -> R.string.loading_more
+                                        moreFailed -> R.string.retry
+                                        else -> R.string.load_more
+                                    },
+                                ),
+                                color = palette.accentText,
+                            )
+                        }
+                    }
+                }
             }
         }
     }

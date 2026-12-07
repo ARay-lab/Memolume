@@ -8,6 +8,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.araylab.memolume.data.Account
+import com.araylab.memolume.data.AttachmentPage
 import com.araylab.memolume.data.ConnectionStore
 import com.araylab.memolume.data.Draft
 import com.araylab.memolume.data.DraftStore
@@ -37,6 +38,7 @@ import java.time.ZoneId
 internal enum class Operation {
     Restore, Connect, Refresh, More, Disconnect, OpenEditor, CloseEditor, SaveMemo,
     AddAttachment, OpenAttachment, DeleteMemo, LoadExplore, LoadArchived, LoadDate, UpdateMemoMeta,
+    LoadAttachments, MoreAttachments,
 }
 
 internal enum class ThemePreference { SYSTEM, LIGHT, DARK }
@@ -65,6 +67,7 @@ internal data class MemolumeState(
     val exploreNeedsRefresh: Boolean = false,
     val archivedMemos: List<Memo> = emptyList(),
     val archivedNextPageToken: String? = null,
+    val attachmentPage: AttachmentPage? = null,
     val destination: NavDestination = NavDestination.Timeline,
     val selectedDate: LocalDate? = null,
     val searchQuery: String = "",
@@ -82,6 +85,7 @@ internal data class MemolumeState(
 ) {
     val shouldLoadExploreOnEntry: Boolean get() = exploreNeedsRefresh || exploreMemos.isEmpty()
     val canEnterExplore: Boolean get() = !shouldLoadExploreOnEntry || operation == null || operation == Operation.LoadDate
+    val canEnterResources: Boolean get() = operation == null || operation == Operation.LoadDate
 
     fun moveMemoAfterArchiveChange(memo: Memo): MemolumeState {
         val order = compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }
@@ -469,6 +473,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     fun selectDestination(destination: NavDestination) {
         val beforeNavigation = mutableState.value
         if (destination == NavDestination.Archived && beforeNavigation.operation != null) return
+        if (destination == NavDestination.Resources && !beforeNavigation.canEnterResources) return
         if (destination == NavDestination.Explore && !beforeNavigation.canEnterExplore) return
         dateCoordinator.cancel()
         val current = mutableState.value
@@ -486,7 +491,16 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             perform(Operation.LoadExplore) { readExploreMemos() }
         } else if (destination == NavDestination.Archived) {
             perform(Operation.LoadArchived) { readArchivedMemos() }
+        } else if (destination == NavDestination.Resources) {
+            refreshAttachments()
         }
+    }
+
+    fun refreshAttachments() = perform(Operation.LoadAttachments) { readAttachments() }
+
+    fun loadMoreAttachments() {
+        val cursor = mutableState.value.attachmentPage?.nextPageToken ?: return
+        perform(Operation.MoreAttachments) { readAttachments(cursor) }
     }
 
     fun selectDate(date: LocalDate?) {
@@ -862,6 +876,15 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
                 page.nextPageToken,
             ),
         )
+    }
+
+    private suspend fun readAttachments(cursor: String? = null) {
+        val client = api ?: return
+        val user = account ?: return
+        val page = client.listAttachments(user, cursor)
+        val current = mutableState.value
+        val updated = if (cursor == null) page else current.attachmentPage?.append(page) ?: return
+        mutableState.value = current.copy(attachmentPage = updated)
     }
 
     private suspend fun loadDateOutcome(date: LocalDate, snapshot: MemolumeState): DateLoadOutcome? {
