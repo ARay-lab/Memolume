@@ -100,6 +100,20 @@ internal object MemolumeIcons {
         }
     }
 
+    val Settings: ImageVector by lazy {
+        strokeIcon("Settings") {
+            moveTo(4f, 6f); lineTo(7f, 6f)
+            moveTo(13f, 6f); lineTo(20f, 6f)
+            circle(10f, 6f, 3f)
+            moveTo(4f, 12f); lineTo(13f, 12f)
+            moveTo(19f, 12f); lineTo(20f, 12f)
+            circle(16f, 12f, 3f)
+            moveTo(4f, 18f); lineTo(5f, 18f)
+            moveTo(11f, 18f); lineTo(20f, 18f)
+            circle(8f, 18f, 3f)
+        }
+    }
+
     val Mic: ImageVector by lazy {
         strokeIcon("Mic") {
             roundedRect(9f, 2.5f, 15f, 13.5f, 3f)

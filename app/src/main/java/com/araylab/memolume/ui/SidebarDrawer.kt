@@ -73,6 +73,7 @@ internal fun MemolumeSidebarSheet(
     onLoadMore: () -> Unit = {},
     onOpenConnection: () -> Unit,
     onCycleTheme: () -> Unit,
+    onOpenSettings: () -> Unit = {},
 ) {
     val palette = LocalMemolumePalette.current
     val tagTree = remember(state.memos) { buildTagTree(state.memos) }
@@ -180,6 +181,14 @@ internal fun MemolumeSidebarSheet(
                         palette = palette,
                         enabled = state.operation == null,
                         onClick = { onSelectDestination(NavDestination.Archived) },
+                    )
+                    SidebarNavItem(
+                        icon = MemolumeIcons.Settings,
+                        label = stringResource(R.string.settings),
+                        count = null,
+                        selected = false,
+                        palette = palette,
+                        onClick = onOpenSettings,
                     )
                 }
 

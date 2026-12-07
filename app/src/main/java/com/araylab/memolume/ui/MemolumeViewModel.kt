@@ -27,10 +27,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.io.File
 import java.time.LocalDate
 import java.time.ZoneId
@@ -59,6 +61,8 @@ internal data class MemolumeState(
     val accountName: String? = null,
     val memos: List<Memo> = emptyList(),
     val nextPageToken: String? = null,
+    // Individually verified entries are visible but don't establish how far pagination has reached.
+    val retainedTimelineMemoNames: Set<String> = emptySet(),
     val dateMemos: List<Memo> = emptyList(),
     val dateNextPageToken: String? = null,
     val dateFilterUsesServerQuery: Boolean = false,
@@ -86,12 +90,43 @@ internal data class MemolumeState(
     val shouldLoadExploreOnEntry: Boolean get() = exploreNeedsRefresh || exploreMemos.isEmpty()
     val canEnterExplore: Boolean get() = !shouldLoadExploreOnEntry || operation == null || operation == Operation.LoadDate
     val canEnterResources: Boolean get() = operation == null || operation == Operation.LoadDate
+    val pagedTimelineMemos: List<Memo> get() =
+        if (retainedTimelineMemoNames.isEmpty()) memos else memos.filterNot { it.name in retainedTimelineMemoNames }
+
+    fun matchesConnection(server: String, account: Account): Boolean =
+        this.server == server && accountName == account.name
+
+    fun withVerifiedConnection(
+        server: String,
+        account: Account,
+        timeline: MemoPage,
+        hasDraft: Boolean,
+    ): MemolumeState {
+        val workspace = if (matchesConnection(server, account)) this else MemolumeState(
+            themePreference = themePreference,
+            operation = operation,
+        )
+        val connected = workspace.copy(
+            server = server,
+            account = account.label,
+            accountName = account.name,
+            hasDraft = hasDraft,
+        )
+        return MemoFeedPagination.applyTimelinePage(connected, null, timeline)
+    }
+
+    fun withRetainedTimelineMemos(retainedMemos: List<Memo>): MemolumeState {
+        if (retainedMemos.isEmpty()) return this
+        return copy(
+            memos = (memos + retainedMemos).sortedWith(timelineOrder),
+            retainedTimelineMemoNames = retainedMemos.mapTo(mutableSetOf(), Memo::name),
+        )
+    }
 
     fun moveMemoAfterArchiveChange(memo: Memo): MemolumeState {
-        val order = compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }
         fun List<Memo>.moveHere(include: Boolean): List<Memo> {
             val remaining = filterNot { it.name == memo.name }
-            return if (include) (remaining + memo).sortedWith(order) else remaining
+            return if (include) (remaining + memo).sortedWith(timelineOrder) else remaining
         }
 
         val exploreChanged = exploreMemos.any { it.name == memo.name } ||
@@ -106,6 +141,7 @@ internal data class MemolumeState(
             exploreMemos = exploreMemos.filterNot { it.name == memo.name },
             viewingMemoName = viewingMemoName.takeUnless { it == memo.name },
             nextPageToken = null,
+            retainedTimelineMemoNames = retainedTimelineMemoNames - memo.name,
             archivedNextPageToken = null,
             dateNextPageToken = null,
             exploreNextPageToken = exploreNextPageToken.takeUnless { exploreChanged },
@@ -113,6 +149,8 @@ internal data class MemolumeState(
         )
     }
 }
+
+private val timelineOrder = compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }
 
 internal data class DateLoadOutcome(
     val timelineMemos: List<Memo>,
@@ -124,6 +162,60 @@ internal data class DateLoadOutcome(
 )
 
 internal object MemoFeedPagination {
+    suspend fun reloadTimelineWindow(
+        previouslyLoaded: List<Memo>,
+        firstPage: MemoPage,
+        fetchPage: suspend (String) -> MemoPage,
+    ): MemoPage {
+        val boundary = previouslyLoaded.maxWithOrNull(timelineOrder)
+        val boundaryNames = previouslyLoaded.filter { boundary != null && timelineOrder.compare(it, boundary) == 0 }
+            .mapTo(mutableSetOf(), Memo::name)
+        val memos = linkedMapOf<String, Memo>()
+        val requestedCursors = mutableSetOf<String>()
+        var page = firstPage
+
+        // Start from the latest page and continue through the old window even if new notes shifted it.
+        while (true) {
+            for (memo in page.memos) {
+                memos.putIfAbsent(memo.name, memo)
+                // A memo moved ahead of the old boundary cannot mark that position as reached.
+                if (boundary != null && timelineOrder.compare(memo, boundary) == 0) {
+                    boundaryNames.remove(memo.name)
+                }
+            }
+            val cursor = page.nextPageToken?.takeUnless { it in requestedCursors }
+            val passedBoundary = boundary != null && page.memos.any { timelineOrder.compare(it, boundary) > 0 }
+            if (cursor == null || boundaryNames.isEmpty() || passedBoundary) {
+                return MemoPage(memos.values.toList(), cursor)
+            }
+            requestedCursors += cursor
+            page = try {
+                fetchPage(cursor)
+            } catch (_: MemosException) {
+                // Keep the last successful page and the cursor that failed so the user can retry it.
+                return MemoPage(memos.values.toList(), cursor)
+            }
+        }
+    }
+
+    suspend fun revalidateMissingTimelineMemos(
+        previouslyLoaded: List<Memo>,
+        refreshed: MemoPage,
+        fetchMemo: suspend (String) -> Memo?,
+    ): List<Memo> {
+        if (refreshed.nextPageToken == null) return emptyList()
+        val pagedNames = refreshed.memos.mapTo(hashSetOf(), Memo::name)
+        return previouslyLoaded.mapNotNull { memo ->
+            if (memo.name in pagedNames) return@mapNotNull null
+            try {
+                fetchMemo(memo.name)
+            } catch (_: MemosException) {
+                // This optional lookup can be retried through normal pagination.
+                null
+            }
+        }
+    }
+
     fun visibleMemos(state: MemolumeState, zone: ZoneId): List<Memo> {
         val selectedDate = state.selectedDate
         val sourceList = when {
@@ -238,16 +330,23 @@ internal object MemoFeedPagination {
                 accountName = accountName,
                 memos = page.memos.distinctBy(Memo::name),
                 nextPageToken = page.nextPageToken,
+                retainedTimelineMemoNames = emptySet(),
             )
         }
-        val mergedMemos = (current.memos + page.memos)
-            .distinctBy(Memo::name)
-            .sortedWith(compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt })
-        return current.copy(
+        return mergeTimelineMemos(current, page.memos).copy(
             account = accountLabel,
             accountName = accountName,
-            memos = mergedMemos,
             nextPageToken = resolveNextToken(current.nextPageToken, requestedCursor, page.nextPageToken),
+        )
+    }
+
+    private fun mergeTimelineMemos(current: MemolumeState, pagedMemos: List<Memo>): MemolumeState {
+        val nowPaged = pagedMemos.mapTo(hashSetOf(), Memo::name).intersect(current.retainedTimelineMemoNames)
+        return current.copy(
+            memos = (current.memos.filterNot { it.name in nowPaged } + pagedMemos)
+                .distinctBy(Memo::name)
+                .sortedWith(timelineOrder),
+            retainedTimelineMemoNames = current.retainedTimelineMemoNames - nowPaged,
         )
     }
 
@@ -276,9 +375,6 @@ internal object MemoFeedPagination {
                 dateFilterUsesServerQuery = true,
             )
         }
-        val mergedTimeline = (latest.memos + outcome.timelineMemos)
-            .distinctBy(Memo::name)
-            .sortedWith(compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt })
         val nextTimelineToken = if (
             latest.nextPageToken == snapshot.nextPageToken ||
             latest.nextPageToken in outcome.consumedCursors
@@ -287,8 +383,7 @@ internal object MemoFeedPagination {
         } else {
             latest.nextPageToken
         }
-        return latest.copy(
-            memos = mergedTimeline,
+        return mergeTimelineMemos(latest, outcome.timelineMemos).copy(
             nextPageToken = nextTimelineToken,
             dateMemos = outcome.dateMemos,
             dateNextPageToken = outcome.dateNextToken,
@@ -375,6 +470,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     private val store = ConnectionStore(application)
     private val drafts = DraftStore(application)
     private var autosave: Job? = null
+    private var timelineReload: Job? = null
     private val mutableState = MutableStateFlow(MemolumeState())
     val state = mutableState.asStateFlow()
 
@@ -412,18 +508,44 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         val client = MemosApi(connection)
         client.checkInstance()
         val verifiedAccount = client.account()
-        val page = client.listMemos(verifiedAccount, null)
+        val current = mutableState.value
+        val previouslyLoaded = current.memos.takeIf { current.matchesConnection(connection.server, verifiedAccount) }
+            .orEmpty()
+        val firstPage = client.listMemos(verifiedAccount, null)
+        val hasDraft = drafts.exists(connection.server, verifiedAccount)
         store.save(connection, verifiedAccount)
         api = client
         account = verifiedAccount
-        mutableState.value = mutableState.value.copy(
-            server = connection.server,
-            account = verifiedAccount.label,
-            accountName = verifiedAccount.name,
-            memos = page.memos.distinctBy(Memo::name),
-            nextPageToken = page.nextPageToken,
-            hasDraft = drafts.exists(connection.server, verifiedAccount),
+        val connected = mutableState.value.withVerifiedConnection(
+            connection.server, verifiedAccount, firstPage, hasDraft,
         )
+        mutableState.value = connected
+        if (previouslyLoaded.isNotEmpty() && firstPage.nextPageToken != null) {
+            timelineReload = viewModelScope.launch {
+                yield()
+                val timeline = MemoFeedPagination.reloadTimelineWindow(current.pagedTimelineMemos, firstPage) { cursor ->
+                    client.listMemos(verifiedAccount, cursor)
+                }
+                ensureActive()
+                val latest = currentTimeline(client, connected) ?: return@launch
+                val reloaded = MemoFeedPagination.applyTimelinePage(latest, null, timeline)
+                mutableState.value = reloaded
+                val retained = MemoFeedPagination.revalidateMissingTimelineMemos(previouslyLoaded, timeline) { name ->
+                    client.findTimelineMemo(verifiedAccount, name)
+                }
+                ensureActive()
+                val latestAfterLookup = currentTimeline(client, reloaded) ?: return@launch
+                mutableState.value = latestAfterLookup.withRetainedTimelineMemos(retained)
+            }
+        }
+    }
+
+    private fun currentTimeline(client: MemosApi, snapshot: MemolumeState): MemolumeState? {
+        val latest = mutableState.value
+        return latest.takeIf {
+            api === client && it.memos == snapshot.memos && it.nextPageToken == snapshot.nextPageToken &&
+                it.retainedTimelineMemoNames == snapshot.retainedTimelineMemoNames
+        }
     }
 
     fun refresh() {
@@ -504,6 +626,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     }
 
     fun selectDate(date: LocalDate?) {
+        timelineReload?.cancel()
         dateCoordinator.select(date)
     }
 
@@ -521,7 +644,11 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             ThemePreference.LIGHT -> ThemePreference.DARK
             ThemePreference.DARK -> ThemePreference.SYSTEM
         }
-        mutableState.value = mutableState.value.copy(themePreference = next)
+        setThemePreference(next)
+    }
+
+    fun setThemePreference(preference: ThemePreference) {
+        mutableState.value = mutableState.value.copy(themePreference = preference)
     }
 
     fun togglePin(memo: Memo) = perform(Operation.UpdateMemoMeta) {
@@ -578,7 +705,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             store.clear()
             api = null
             account = null
-            mutableState.value = MemolumeState()
+            mutableState.value = MemolumeState(themePreference = mutableState.value.themePreference)
         }
     }
 
@@ -613,6 +740,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         client.deleteMemo(name)
         mutableState.value = current.copy(
             memos = current.memos.filterNot { it.name == name },
+            retainedTimelineMemoNames = current.retainedTimelineMemoNames - name,
             dateMemos = current.dateMemos.filterNot { it.name == name },
             archivedMemos = current.archivedMemos.filterNot { it.name == name },
             viewingMemoName = if (current.viewingMemoName == name) null else current.viewingMemoName,
@@ -894,7 +1022,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         return MemoFeedPagination.loadDateWithFallback(
             date = date,
             zone = zone,
-            initialTimelineMemos = snapshot.memos,
+            initialTimelineMemos = snapshot.pagedTimelineMemos,
             initialTimelineNextToken = snapshot.nextPageToken,
             fetchDatePage = { cursor -> client.listMemosByDate(user, date, zone, cursor) },
             fetchTimelinePage = { cursor -> client.listMemos(user, cursor, archived = false) },
@@ -922,6 +1050,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     private fun perform(operation: Operation, block: suspend () -> Unit) {
         val current = mutableState.value
         if (current.operation != null) return
+        timelineReload?.cancel()
         mutableState.value = current.copy(operation = operation, failure = null, failedOperation = null)
         viewModelScope.launch {
             try {

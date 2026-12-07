@@ -248,13 +248,30 @@ internal class MemosApi(private val connection: Connection) {
         return confirmedMemo(response, account, draft, resource)
     }
 
-    suspend fun getOwnMemo(account: Account, name: String): Memo {
+    suspend fun getOwnMemo(account: Account, name: String): Memo = decodeMemo(
+        getOwnedMemoResponse(account, name) ?: throw MemosException(Failure.MemoMissing, 404),
+    )
+
+    suspend fun findTimelineMemo(account: Account, name: String): Memo? {
+        val response = try {
+            getOwnedMemoResponse(account, name)
+        } catch (error: MemosException) {
+            if (error.failure != Failure.Forbidden) throw error
+            null
+        } ?: return null
+        if (response.text("parent").isNotBlank() || response.text("state").ifBlank { "NORMAL" } != "NORMAL") {
+            return null
+        }
+        return decodeMemo(response, account.label)
+    }
+
+    private suspend fun getOwnedMemoResponse(account: Account, name: String): JSONObject? {
         require(memoResource.matches(name))
-        val response = getIfPresent("/api/$name") ?: throw MemosException(Failure.MemoMissing, 404)
+        val response = getIfPresent("/api/$name") ?: return null
         if (response.text("creator") != account.name || response.text("name") != name) {
             throw MemosException(Failure.Forbidden)
         }
-        return decodeMemo(response)
+        return response
     }
 
     suspend fun deleteMemo(name: String) {
