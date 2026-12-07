@@ -95,6 +95,8 @@
     <string name="empty_explore">当前实例还没有公开笔记。</string>
     <string name="empty_resources">还没有任何附件。</string>
     <string name="empty_archived">没有已归档的笔记。</string>
+    <string name="empty_archived_help">在时间线归档的笔记会出现在这里。</string>
+    <string name="back_to_timeline">返回时间线</string>
     <string name="empty_date">这一天没有写下笔记。</string>
     <string name="empty_search">没有找到匹配的笔记。</string>
     <string name="pin_memo">置顶</string>

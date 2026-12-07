@@ -21,6 +21,40 @@ import java.time.ZoneId
 class PrReviewFixesTest {
 
     @Test
+    fun archivingAndRestoringMovesMemoBetweenFeedsAndInvalidatesOldOffsets() {
+        val zone = ZoneId.systemDefault()
+        val date = LocalDate.of(2026, 12, 7)
+        val memo = memoOn("memos/move", date, zone, "Move this memo")
+        val other = memoOn("memos/keep", date, zone, "Keep this memo")
+        val initial = MemolumeState(
+            memos = listOf(memo, other),
+            dateMemos = listOf(memo, other),
+            exploreMemos = listOf(memo),
+            nextPageToken = "active-offset",
+            archivedNextPageToken = "archive-offset",
+            dateNextPageToken = "date-offset",
+            selectedDate = date,
+            viewingMemoName = memo.name,
+        )
+
+        val archivedMemo = memo.copy(archived = true)
+        val archived = initial.moveMemoAfterArchiveChange(archivedMemo)
+        assertEquals(listOf(other), archived.memos)
+        assertEquals(listOf(other), archived.dateMemos)
+        assertEquals(listOf(archivedMemo), archived.archivedMemos)
+        assertTrue(archived.exploreMemos.isEmpty())
+        assertNull(archived.viewingMemoName)
+        assertNull(archived.nextPageToken)
+        assertNull(archived.archivedNextPageToken)
+        assertNull(archived.dateNextPageToken)
+
+        val restored = archived.moveMemoAfterArchiveChange(memo.copy(pinned = true))
+        assertTrue(restored.archivedMemos.isEmpty())
+        assertEquals(listOf(memo.copy(pinned = true), other), restored.memos)
+        assertEquals(restored.memos, restored.dateMemos)
+    }
+
+    @Test
     fun togglingSecondDuplicateUncheckedTaskOnlyModifiesSecondLine() {
         val original = """
             购物清单
