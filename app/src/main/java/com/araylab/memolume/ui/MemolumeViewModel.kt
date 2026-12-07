@@ -178,6 +178,45 @@ internal object MemoFeedPagination {
     }
 
     /**
+     * Applies a fetched timeline [page] requested at [requestedCursor] without regressing
+     * [MemolumeState.nextPageToken] if concurrent pagination already advanced past [requestedCursor].
+     */
+    fun applyTimelinePage(
+        current: MemolumeState,
+        requestedCursor: String?,
+        page: com.araylab.memolume.data.MemoPage,
+        accountLabel: String? = current.account,
+        accountName: String? = current.accountName,
+    ): MemolumeState {
+        if (requestedCursor == null) {
+            return current.copy(
+                account = accountLabel,
+                accountName = accountName,
+                memos = page.memos.distinctBy(Memo::name),
+                nextPageToken = page.nextPageToken,
+            )
+        }
+        val mergedMemos = (current.memos + page.memos)
+            .distinctBy(Memo::name)
+            .sortedWith(compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt })
+        return current.copy(
+            account = accountLabel,
+            accountName = accountName,
+            memos = mergedMemos,
+            nextPageToken = resolveNextToken(current.nextPageToken, requestedCursor, page.nextPageToken),
+        )
+    }
+
+    fun resolveNextToken(
+        currentToken: String?,
+        requestedCursor: String?,
+        responseToken: String?,
+    ): String? {
+        if (requestedCursor != null && currentToken != requestedCursor) return currentToken
+        return responseToken?.takeUnless { it == requestedCursor }
+    }
+
+    /**
      * Merges a completed date query into [latest] without clobbering newer timeline pages loaded
      * concurrently since [snapshot] was captured.
      */
@@ -738,13 +777,12 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         val client = api ?: return
         val user = account ?: client.account().also { account = it }
         val page = client.listMemos(user, cursor, archived = false)
-        val current = mutableState.value
-        val original = if (cursor == null) emptyList() else current.memos
-        mutableState.value = current.copy(
-            account = user.label,
+        mutableState.value = MemoFeedPagination.applyTimelinePage(
+            current = mutableState.value,
+            requestedCursor = cursor,
+            page = page,
+            accountLabel = user.label,
             accountName = user.name,
-            memos = (original + page.memos).distinctBy(Memo::name),
-            nextPageToken = page.nextPageToken?.takeUnless { it == cursor },
         )
     }
 
@@ -755,7 +793,11 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         val original = if (cursor == null) emptyList() else current.exploreMemos
         mutableState.value = current.copy(
             exploreMemos = (original + page.memos).distinctBy(Memo::name),
-            exploreNextPageToken = page.nextPageToken?.takeUnless { it == cursor },
+            exploreNextPageToken = MemoFeedPagination.resolveNextToken(
+                current.exploreNextPageToken,
+                cursor,
+                page.nextPageToken,
+            ),
         )
     }
 
@@ -767,7 +809,11 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         val original = if (cursor == null) emptyList() else current.archivedMemos
         mutableState.value = current.copy(
             archivedMemos = (original + page.memos).distinctBy(Memo::name),
-            archivedNextPageToken = page.nextPageToken?.takeUnless { it == cursor },
+            archivedNextPageToken = MemoFeedPagination.resolveNextToken(
+                current.archivedNextPageToken,
+                cursor,
+                page.nextPageToken,
+            ),
         )
     }
 
@@ -794,7 +840,11 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         if (current.selectedDate == date) {
             mutableState.value = current.copy(
                 dateMemos = (current.dateMemos + page.memos).distinctBy(Memo::name),
-                dateNextPageToken = page.nextPageToken?.takeUnless { it == cursor },
+                dateNextPageToken = MemoFeedPagination.resolveNextToken(
+                    current.dateNextPageToken,
+                    cursor,
+                    page.nextPageToken,
+                ),
             )
         }
     }

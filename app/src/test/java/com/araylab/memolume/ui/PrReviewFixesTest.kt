@@ -6,6 +6,7 @@ import com.araylab.memolume.data.MemoPage
 import com.araylab.memolume.data.MemoVisibility
 import com.araylab.memolume.data.MemosException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
@@ -327,6 +328,144 @@ class PrReviewFixesTest {
         assertEquals(listOf(page1Memo, page2Memo, page3Memo), state.memos)
         assertEquals("page-4", state.nextPageToken)
         assertEquals(listOf(page2Memo), state.dateMemos)
+    }
+
+    @Test
+    fun fallbackDateQueryFinishingBeforeLateTimelinePaginationDoesNotRegressCursor() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val day = LocalDate.of(2026, 12, 7)
+        val targetDate = LocalDate.of(2026, 12, 2)
+        val page1Memo = memoOn("memos/p1", day, zone, "Page 1")
+        val page2Memo = memoOn("memos/p2", day.minusDays(1), zone, "Page 2")
+        val page3Memo = memoOn("memos/p3", day.minusDays(2), zone, "Page 3")
+        val page4Memo = memoOn("memos/p4", targetDate, zone, "Page 4 target")
+
+        var state = MemolumeState(
+            memos = listOf(page1Memo),
+            nextPageToken = "page-2",
+        )
+
+        val loadMoreStarted = CompletableDeferred<Unit>()
+        val loadMoreGate = CompletableDeferred<Unit>()
+
+        // 1. User taps "Load more" starting at cursor "page-2" (slow network response).
+        val loadMoreJob = launch {
+            val requestedCursor = state.nextPageToken
+            loadMoreStarted.complete(Unit)
+            loadMoreGate.await()
+            val latePage = MemoPage(listOf(page2Memo), nextPageToken = "page-3")
+            state = MemoFeedPagination.applyTimelinePage(
+                current = state,
+                requestedCursor = requestedCursor,
+                page = latePage,
+            )
+        }
+        loadMoreStarted.await()
+
+        // 2. User selects targetDate; fallback scans pages 2..4 and finishes BEFORE loadMore returns.
+        val coordinator = DateSelectionCoordinator(
+            scope = this,
+            readState = { state },
+            writeState = { state = it },
+            loadDate = { date, snapshot ->
+                MemoFeedPagination.loadDateWithFallback(
+                    date = date,
+                    zone = zone,
+                    initialTimelineMemos = snapshot.memos,
+                    initialTimelineNextToken = snapshot.nextPageToken,
+                    fetchDatePage = { throw MemosException(Failure.UnsupportedServer, 400) },
+                    fetchTimelinePage = { cursor ->
+                        when (cursor) {
+                            "page-2" -> MemoPage(listOf(page2Memo), nextPageToken = "page-3")
+                            "page-3" -> MemoPage(listOf(page3Memo), nextPageToken = "page-4")
+                            "page-4" -> MemoPage(listOf(page4Memo), nextPageToken = "page-5")
+                            else -> error("Unexpected cursor: $cursor")
+                        }
+                    },
+                )
+            },
+        )
+        coordinator.select(targetDate)
+        yield()
+        yield()
+
+        assertEquals("page-5", state.nextPageToken)
+        assertEquals(listOf(page1Memo, page2Memo, page3Memo, page4Memo), state.memos)
+
+        // 3. Now the stale page-2 response from step 1 finishes; cursor must NOT regress to "page-3".
+        loadMoreGate.complete(Unit)
+        loadMoreJob.join()
+
+        assertEquals("page-5", state.nextPageToken)
+        assertEquals(listOf(page1Memo, page2Memo, page3Memo, page4Memo), state.memos)
+        assertEquals(listOf(page4Memo), state.dateMemos)
+    }
+
+    @Test
+    fun fallbackDateQueryReachingEndBeforeLateTimelinePaginationDoesNotRestoreLoadMore() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val day = LocalDate.of(2026, 12, 7)
+        val targetDate = LocalDate.of(2026, 12, 2)
+        val page1Memo = memoOn("memos/p1", day, zone, "Page 1")
+        val page2Memo = memoOn("memos/p2", day.minusDays(1), zone, "Page 2")
+        val page3Memo = memoOn("memos/p3", targetDate, zone, "Page 3 final target")
+
+        var state = MemolumeState(
+            memos = listOf(page1Memo),
+            nextPageToken = "page-2",
+        )
+
+        val loadMoreStarted = CompletableDeferred<Unit>()
+        val loadMoreGate = CompletableDeferred<Unit>()
+
+        val loadMoreJob = launch {
+            val requestedCursor = state.nextPageToken
+            loadMoreStarted.complete(Unit)
+            loadMoreGate.await()
+            val latePage = MemoPage(listOf(page2Memo), nextPageToken = "page-3")
+            state = MemoFeedPagination.applyTimelinePage(
+                current = state,
+                requestedCursor = requestedCursor,
+                page = latePage,
+            )
+        }
+        loadMoreStarted.await()
+
+        val coordinator = DateSelectionCoordinator(
+            scope = this,
+            readState = { state },
+            writeState = { state = it },
+            loadDate = { date, snapshot ->
+                MemoFeedPagination.loadDateWithFallback(
+                    date = date,
+                    zone = zone,
+                    initialTimelineMemos = snapshot.memos,
+                    initialTimelineNextToken = snapshot.nextPageToken,
+                    fetchDatePage = { throw MemosException(Failure.UnsupportedServer, 400) },
+                    fetchTimelinePage = { cursor ->
+                        when (cursor) {
+                            "page-2" -> MemoPage(listOf(page2Memo), nextPageToken = "page-3")
+                            "page-3" -> MemoPage(listOf(page3Memo), nextPageToken = null)
+                            else -> error("Unexpected cursor: $cursor")
+                        }
+                    },
+                )
+            },
+        )
+        coordinator.select(targetDate)
+        yield()
+        yield()
+
+        assertNull(state.nextPageToken)
+        assertFalse(MemoFeedPagination.shouldShowLoadMore(state))
+
+        // Late page-2 completion must keep nextPageToken == null so "Load more" stays hidden.
+        loadMoreGate.complete(Unit)
+        loadMoreJob.join()
+
+        assertNull(state.nextPageToken)
+        assertFalse(MemoFeedPagination.shouldShowLoadMore(state))
+        assertEquals(listOf(page1Memo, page2Memo, page3Memo), state.memos)
     }
 
     private fun memoOn(name: String, date: LocalDate, zone: ZoneId, content: String) = Memo(
