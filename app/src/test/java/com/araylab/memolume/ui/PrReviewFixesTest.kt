@@ -37,11 +37,12 @@ class PrReviewFixesTest {
             firstLoad, "page-2", MemoPage(listOf(older), "page-3"),
         ).copy(destination = NavDestination.Tag("archive"))
 
-        val requested = mutableListOf<String?>()
-        val refreshed = MemoFeedPagination.reloadTimelineWindow(filtered.memos) { cursor ->
+        val requested = mutableListOf<String>()
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(
+            filtered.memos, MemoPage(listOf(added), "new-page-2"),
+        ) { cursor ->
             requested += cursor
             when (cursor) {
-                null -> MemoPage(listOf(added), "new-page-2")
                 "new-page-2" -> MemoPage(listOf(newest), "new-page-3")
                 "new-page-3" -> MemoPage(listOf(older), "new-page-4")
                 else -> error("Unexpected cursor: $cursor")
@@ -49,7 +50,7 @@ class PrReviewFixesTest {
         }
         val updated = filtered.withVerifiedConnection(server, user, refreshed, hasDraft = false)
 
-        assertEquals(listOf(null, "new-page-2", "new-page-3"), requested)
+        assertEquals(listOf("new-page-2", "new-page-3"), requested)
         assertEquals(listOf(added, newest, older), updated.memos)
         assertEquals(listOf(older), MemoFeedPagination.visibleMemos(updated, zone))
         assertEquals("new-page-4", MemoFeedPagination.activeNextPageToken(updated))
@@ -74,9 +75,10 @@ class PrReviewFixesTest {
             firstLoad, "page-2", MemoPage(listOf(tagged, oldest), "page-3"),
         ).copy(destination = NavDestination.Tag("archive"))
 
-        val refreshed = MemoFeedPagination.reloadTimelineWindow(filtered.memos) { cursor ->
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(
+            filtered.memos, MemoPage(listOf(pinned, newest), "fresh-page-2"),
+        ) { cursor ->
             when (cursor) {
-                null -> MemoPage(listOf(pinned, newest), "fresh-page-2")
                 "fresh-page-2" -> MemoPage(listOf(tagged, older), "fresh-page-3")
                 else -> error("Unexpected cursor: $cursor")
             }
@@ -104,9 +106,10 @@ class PrReviewFixesTest {
             server, user, MemoPage(listOf(newest, deleted, tagged), "old-page-2"), hasDraft = false,
         ).copy(destination = NavDestination.Tag("archive"))
 
-        val refreshed = MemoFeedPagination.reloadTimelineWindow(previous.pagedTimelineMemos) { cursor ->
-            assertNull(cursor)
-            MemoPage(listOf(newest, replacement), "fresh-page-2")
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(
+            previous.pagedTimelineMemos, MemoPage(listOf(newest, replacement), "fresh-page-2"),
+        ) { cursor ->
+            error("The first page already passed the old window; unexpected cursor: $cursor")
         }
         val requested = mutableListOf<String>()
         val retained = MemoFeedPagination.revalidateMissingTimelineMemos(previous.memos, refreshed) { name ->
@@ -174,9 +177,10 @@ class PrReviewFixesTest {
             server, user, MemoPage(listOf(original), null), hasDraft = false,
         )
 
-        val refreshed = MemoFeedPagination.reloadTimelineWindow(previous.memos) { cursor ->
-            assertNull(cursor)
-            MemoPage(listOf(added, original), null)
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(
+            previous.memos, MemoPage(listOf(added, original), null),
+        ) { cursor ->
+            error("The validated page is complete; unexpected cursor: $cursor")
         }
         val updated = previous.withVerifiedConnection(server, user, refreshed, hasDraft = false)
 
@@ -192,15 +196,39 @@ class PrReviewFixesTest {
         val deleted = memoOn("memos/deleted", date.minusDays(1), zone, "Deleted on the web")
         val older = memoOn("memos/older", date.minusDays(2), zone, "Older note")
 
-        val refreshed = MemoFeedPagination.reloadTimelineWindow(listOf(newest, deleted)) { cursor ->
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(
+            listOf(newest, deleted), MemoPage(listOf(newest), "next"),
+        ) { cursor ->
             when (cursor) {
-                null -> MemoPage(listOf(newest), "next")
                 "next" -> MemoPage(listOf(older), "remaining")
                 else -> error("Reload must stop once it passes the old boundary")
             }
         }
 
         assertEquals(MemoPage(listOf(newest, older), "remaining"), refreshed)
+    }
+
+    @Test
+    fun failedBackgroundPageKeepsVerifiedFirstPageAndItsRetryCursor() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val date = LocalDate.of(2026, 12, 7)
+        val first = memoOn("memos/first", date, zone, "Verified first page")
+        val older = memoOn("memos/older", date.minusDays(1), zone, "Previously loaded page")
+        val server = "https://memos.example.com"
+        val user = Account("users/1", "Author")
+        val firstPage = MemoPage(listOf(first), "next")
+        val connected = MemolumeState().withVerifiedConnection(server, user, firstPage, hasDraft = false)
+
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(listOf(first, older), firstPage) { cursor ->
+            assertEquals("next", cursor)
+            throw MemosException(Failure.ServerError, 500)
+        }
+        val afterRefresh = MemoFeedPagination.applyTimelinePage(connected, null, refreshed)
+        assertEquals(connected, afterRefresh)
+
+        val retried = MemoFeedPagination.applyTimelinePage(afterRefresh, "next", MemoPage(listOf(older), null))
+        assertEquals(listOf(first, older), retried.memos)
+        assertNull(retried.nextPageToken)
     }
 
     @Test
