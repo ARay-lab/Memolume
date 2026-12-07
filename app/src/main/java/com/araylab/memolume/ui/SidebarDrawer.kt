@@ -77,7 +77,6 @@ internal fun MemolumeSidebarSheet(
     val palette = LocalMemolumePalette.current
     val tagTree = remember(state.memos) { buildTagTree(state.memos) }
     val expandedGroups = remember { mutableStateMapOf<String, Boolean>() }
-    val resourceCount = remember(state.memos) { state.memos.sumOf { it.attachments.size } }
 
     ModalDrawerSheet(
         modifier = Modifier.width(316.dp).fillMaxHeight(),
@@ -167,9 +166,10 @@ internal fun MemolumeSidebarSheet(
                     SidebarNavItem(
                         icon = MemolumeIcons.Image,
                         label = stringResource(R.string.resources),
-                        count = resourceCount.takeIf { it > 0 },
+                        count = state.attachmentPage?.attachments?.size?.takeIf { it > 0 },
                         selected = state.destination == NavDestination.Resources,
                         palette = palette,
+                        enabled = state.canEnterResources,
                         onClick = { onSelectDestination(NavDestination.Resources) },
                     )
                     SidebarNavItem(
