@@ -383,6 +383,7 @@ internal fun MemoEditor(
                         else LiveMarkdownTransformation(input.selection.start, palette, livePreview, focusMode).filter(text)
                     }
                 }
+                val textStartPadding = 8.dp
 
                 Box(
                     modifier = Modifier
@@ -395,6 +396,8 @@ internal fun MemoEditor(
                             text = stringResource(R.string.memo_prompt),
                             style = MaterialTheme.typography.bodyLarge,
                             color = palette.inkMuted,
+                            // Leave room for the blinking caret while the empty editor is focused.
+                            modifier = Modifier.padding(start = textStartPadding + 8.dp),
                         )
                     }
                     BasicTextField(
@@ -415,7 +418,7 @@ internal fun MemoEditor(
                             .fillMaxWidth()
                             .heightIn(min = if (isFullScreen) 240.dp else 140.dp)
                             .focusRequester(focusRequester)
-                            .padding(start = 8.dp)
+                            .padding(start = textStartPadding)
                             .drawBehind {
                                 if (livePreview) {
                                     drawMarkdownLineDecorations(
