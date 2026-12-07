@@ -59,6 +59,8 @@ internal data class MemolumeState(
     val accountName: String? = null,
     val memos: List<Memo> = emptyList(),
     val nextPageToken: String? = null,
+    // Individually verified entries are visible but don't establish how far pagination has reached.
+    val retainedTimelineMemoNames: Set<String> = emptySet(),
     val dateMemos: List<Memo> = emptyList(),
     val dateNextPageToken: String? = null,
     val dateFilterUsesServerQuery: Boolean = false,
@@ -86,6 +88,8 @@ internal data class MemolumeState(
     val shouldLoadExploreOnEntry: Boolean get() = exploreNeedsRefresh || exploreMemos.isEmpty()
     val canEnterExplore: Boolean get() = !shouldLoadExploreOnEntry || operation == null || operation == Operation.LoadDate
     val canEnterResources: Boolean get() = operation == null || operation == Operation.LoadDate
+    val pagedTimelineMemos: List<Memo> get() =
+        if (retainedTimelineMemoNames.isEmpty()) memos else memos.filterNot { it.name in retainedTimelineMemoNames }
 
     fun matchesConnection(server: String, account: Account): Boolean =
         this.server == server && accountName == account.name
@@ -95,6 +99,7 @@ internal data class MemolumeState(
         account: Account,
         timeline: MemoPage,
         hasDraft: Boolean,
+        retainedMemos: List<Memo> = emptyList(),
     ): MemolumeState {
         val workspace = if (matchesConnection(server, account)) this else MemolumeState(
             themePreference = themePreference,
@@ -106,14 +111,18 @@ internal data class MemolumeState(
             accountName = account.name,
             hasDraft = hasDraft,
         )
-        return MemoFeedPagination.applyTimelinePage(connected, null, timeline)
+        val refreshed = MemoFeedPagination.applyTimelinePage(connected, null, timeline)
+        if (retainedMemos.isEmpty()) return refreshed
+        return refreshed.copy(
+            memos = (refreshed.memos + retainedMemos).sortedWith(timelineOrder),
+            retainedTimelineMemoNames = retainedMemos.mapTo(mutableSetOf(), Memo::name),
+        )
     }
 
     fun moveMemoAfterArchiveChange(memo: Memo): MemolumeState {
-        val order = compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }
         fun List<Memo>.moveHere(include: Boolean): List<Memo> {
             val remaining = filterNot { it.name == memo.name }
-            return if (include) (remaining + memo).sortedWith(order) else remaining
+            return if (include) (remaining + memo).sortedWith(timelineOrder) else remaining
         }
 
         val exploreChanged = exploreMemos.any { it.name == memo.name } ||
@@ -128,6 +137,7 @@ internal data class MemolumeState(
             exploreMemos = exploreMemos.filterNot { it.name == memo.name },
             viewingMemoName = viewingMemoName.takeUnless { it == memo.name },
             nextPageToken = null,
+            retainedTimelineMemoNames = retainedTimelineMemoNames - memo.name,
             archivedNextPageToken = null,
             dateNextPageToken = null,
             exploreNextPageToken = exploreNextPageToken.takeUnless { exploreChanged },
@@ -135,6 +145,8 @@ internal data class MemolumeState(
         )
     }
 }
+
+private val timelineOrder = compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }
 
 internal data class DateLoadOutcome(
     val timelineMemos: List<Memo>,
@@ -150,9 +162,8 @@ internal object MemoFeedPagination {
         previouslyLoaded: List<Memo>,
         fetchPage: suspend (String?) -> MemoPage,
     ): MemoPage {
-        val order = compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }
-        val boundary = previouslyLoaded.maxWithOrNull(order)
-        val boundaryNames = previouslyLoaded.filter { boundary != null && order.compare(it, boundary) == 0 }
+        val boundary = previouslyLoaded.maxWithOrNull(timelineOrder)
+        val boundaryNames = previouslyLoaded.filter { boundary != null && timelineOrder.compare(it, boundary) == 0 }
             .mapTo(mutableSetOf(), Memo::name)
         val memos = linkedMapOf<String, Memo>()
         val requestedCursors = mutableSetOf<String?>()
@@ -165,15 +176,27 @@ internal object MemoFeedPagination {
             for (memo in page.memos) {
                 memos.putIfAbsent(memo.name, memo)
                 // A memo moved ahead of the old boundary cannot mark that position as reached.
-                if (boundary != null && order.compare(memo, boundary) == 0) {
+                if (boundary != null && timelineOrder.compare(memo, boundary) == 0) {
                     boundaryNames.remove(memo.name)
                 }
             }
             cursor = page.nextPageToken?.takeUnless { it in requestedCursors }
-            val passedBoundary = boundary != null && page.memos.any { order.compare(it, boundary) > 0 }
+            val passedBoundary = boundary != null && page.memos.any { timelineOrder.compare(it, boundary) > 0 }
         } while (cursor != null && boundaryNames.isNotEmpty() && !passedBoundary)
 
         return MemoPage(memos.values.toList(), cursor)
+    }
+
+    suspend fun revalidateMissingTimelineMemos(
+        previouslyLoaded: List<Memo>,
+        refreshed: MemoPage,
+        fetchMemo: suspend (String) -> Memo?,
+    ): List<Memo> {
+        if (refreshed.nextPageToken == null) return emptyList()
+        val pagedNames = refreshed.memos.mapTo(hashSetOf(), Memo::name)
+        return previouslyLoaded.mapNotNull { memo ->
+            if (memo.name in pagedNames) null else fetchMemo(memo.name)
+        }
     }
 
     fun visibleMemos(state: MemolumeState, zone: ZoneId): List<Memo> {
@@ -290,16 +313,23 @@ internal object MemoFeedPagination {
                 accountName = accountName,
                 memos = page.memos.distinctBy(Memo::name),
                 nextPageToken = page.nextPageToken,
+                retainedTimelineMemoNames = emptySet(),
             )
         }
-        val mergedMemos = (current.memos + page.memos)
-            .distinctBy(Memo::name)
-            .sortedWith(compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt })
-        return current.copy(
+        return mergeTimelineMemos(current, page.memos).copy(
             account = accountLabel,
             accountName = accountName,
-            memos = mergedMemos,
             nextPageToken = resolveNextToken(current.nextPageToken, requestedCursor, page.nextPageToken),
+        )
+    }
+
+    private fun mergeTimelineMemos(current: MemolumeState, pagedMemos: List<Memo>): MemolumeState {
+        val nowPaged = pagedMemos.mapTo(hashSetOf(), Memo::name).intersect(current.retainedTimelineMemoNames)
+        return current.copy(
+            memos = (current.memos.filterNot { it.name in nowPaged } + pagedMemos)
+                .distinctBy(Memo::name)
+                .sortedWith(timelineOrder),
+            retainedTimelineMemoNames = current.retainedTimelineMemoNames - nowPaged,
         )
     }
 
@@ -328,9 +358,6 @@ internal object MemoFeedPagination {
                 dateFilterUsesServerQuery = true,
             )
         }
-        val mergedTimeline = (latest.memos + outcome.timelineMemos)
-            .distinctBy(Memo::name)
-            .sortedWith(compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt })
         val nextTimelineToken = if (
             latest.nextPageToken == snapshot.nextPageToken ||
             latest.nextPageToken in outcome.consumedCursors
@@ -339,8 +366,7 @@ internal object MemoFeedPagination {
         } else {
             latest.nextPageToken
         }
-        return latest.copy(
-            memos = mergedTimeline,
+        return mergeTimelineMemos(latest, outcome.timelineMemos).copy(
             nextPageToken = nextTimelineToken,
             dateMemos = outcome.dateMemos,
             dateNextPageToken = outcome.dateNextToken,
@@ -467,15 +493,19 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         val current = mutableState.value
         val previouslyLoaded = current.memos.takeIf { current.matchesConnection(connection.server, verifiedAccount) }
             .orEmpty()
-        val timeline = MemoFeedPagination.reloadTimelineWindow(previouslyLoaded) { cursor ->
+        val pagedMemos = if (previouslyLoaded.isEmpty()) emptyList() else current.pagedTimelineMemos
+        val timeline = MemoFeedPagination.reloadTimelineWindow(pagedMemos) { cursor ->
             client.listMemos(verifiedAccount, cursor)
+        }
+        val retainedMemos = MemoFeedPagination.revalidateMissingTimelineMemos(previouslyLoaded, timeline) { name ->
+            client.findTimelineMemo(verifiedAccount, name)
         }
         val hasDraft = drafts.exists(connection.server, verifiedAccount)
         store.save(connection, verifiedAccount)
         api = client
         account = verifiedAccount
         mutableState.value = mutableState.value.withVerifiedConnection(
-            connection.server, verifiedAccount, timeline, hasDraft,
+            connection.server, verifiedAccount, timeline, hasDraft, retainedMemos,
         )
     }
 
@@ -670,6 +700,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         client.deleteMemo(name)
         mutableState.value = current.copy(
             memos = current.memos.filterNot { it.name == name },
+            retainedTimelineMemoNames = current.retainedTimelineMemoNames - name,
             dateMemos = current.dateMemos.filterNot { it.name == name },
             archivedMemos = current.archivedMemos.filterNot { it.name == name },
             viewingMemoName = if (current.viewingMemoName == name) null else current.viewingMemoName,
@@ -951,7 +982,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         return MemoFeedPagination.loadDateWithFallback(
             date = date,
             zone = zone,
-            initialTimelineMemos = snapshot.memos,
+            initialTimelineMemos = snapshot.pagedTimelineMemos,
             initialTimelineNextToken = snapshot.nextPageToken,
             fetchDatePage = { cursor -> client.listMemosByDate(user, date, zone, cursor) },
             fetchTimelinePage = { cursor -> client.listMemos(user, cursor, archived = false) },

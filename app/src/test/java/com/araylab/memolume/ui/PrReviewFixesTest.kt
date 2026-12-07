@@ -89,6 +89,49 @@ class PrReviewFixesTest {
     }
 
     @Test
+    fun updatingTokenKeepsAnUnpinnedTagResultWithoutAdvancingTheCursor() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val date = LocalDate.of(2026, 12, 7)
+        val newest = memoOn("memos/newest", date, zone, "Still pinned").copy(pinned = true)
+        val deleted = memoOn("memos/deleted", date.minusDays(1), zone, "Removed on the web").copy(pinned = true)
+        val tagged = memoOn("memos/tagged", date.minusDays(3), zone, "Tagged note")
+            .copy(pinned = true, tags = listOf("archive"))
+        val unpinned = tagged.copy(pinned = false)
+        val replacement = memoOn("memos/replacement", date.minusDays(2), zone, "New first-page entry")
+        val server = "https://memos.example.com"
+        val user = Account("users/1", "Author")
+        val previous = MemolumeState().withVerifiedConnection(
+            server, user, MemoPage(listOf(newest, deleted, tagged), "old-page-2"), hasDraft = false,
+        ).copy(destination = NavDestination.Tag("archive"))
+
+        val refreshed = MemoFeedPagination.reloadTimelineWindow(previous.pagedTimelineMemos) { cursor ->
+            assertNull(cursor)
+            MemoPage(listOf(newest, replacement), "fresh-page-2")
+        }
+        val requested = mutableListOf<String>()
+        val retained = MemoFeedPagination.revalidateMissingTimelineMemos(previous.memos, refreshed) { name ->
+            requested += name
+            if (name == tagged.name) unpinned else null
+        }
+        val updated = previous.withVerifiedConnection(
+            server, user, refreshed, hasDraft = false, retainedMemos = retained,
+        )
+
+        assertEquals(listOf(deleted.name, tagged.name), requested)
+        assertEquals(listOf(newest, replacement), updated.pagedTimelineMemos)
+        assertEquals(listOf(unpinned), MemoFeedPagination.visibleMemos(updated, zone))
+        assertEquals("fresh-page-2", MemoFeedPagination.activeNextPageToken(updated))
+
+        val newestVersion = unpinned.copy(content = "Edited again on the web")
+        val loadedMore = MemoFeedPagination.applyTimelinePage(
+            updated, "fresh-page-2", MemoPage(listOf(newestVersion), "fresh-page-3"),
+        )
+        assertTrue(loadedMore.retainedTimelineMemoNames.isEmpty())
+        assertEquals(listOf(newestVersion), MemoFeedPagination.visibleMemos(loadedMore, zone))
+        assertEquals("fresh-page-3", MemoFeedPagination.activeNextPageToken(loadedMore))
+    }
+
+    @Test
     fun updatingTokenRefreshesTheLatestPageOfAnExhaustedTimeline() = runBlocking {
         val zone = ZoneId.of("UTC")
         val date = LocalDate.of(2026, 12, 7)
