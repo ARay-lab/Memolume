@@ -180,8 +180,8 @@ internal fun MemolumeScreen(state: MemolumeState, model: MemolumeViewModel) {
 internal fun MemolumeScreenContent(state: MemolumeState, actions: MemolumeActions) {
     val palette = LocalMemolumePalette.current
     var deleteName by rememberSaveable { mutableStateOf<String?>(null) }
-    val allKnownMemos = remember(state.memos, state.exploreMemos, state.archivedMemos) {
-        (state.memos + state.exploreMemos + state.archivedMemos).distinctBy(Memo::name)
+    val allKnownMemos = remember(state.memos, state.dateMemos, state.exploreMemos, state.archivedMemos) {
+        (state.memos + state.dateMemos + state.exploreMemos + state.archivedMemos).distinctBy(Memo::name)
     }
     val viewingMemo = remember(state.viewingMemoName, allKnownMemos) {
         state.viewingMemoName?.let { target -> allKnownMemos.firstOrNull { it.name == target } }
@@ -443,6 +443,7 @@ private fun MainWorkspace(
                     scope.launch { drawerState.close() }
                     actions.onSelectDate(date)
                 },
+                onLoadMore = actions.onLoadMore,
                 onOpenConnection = {
                     scope.launch { drawerState.close() }
                     showConnection = true
@@ -674,35 +675,22 @@ private fun MemoFeedList(
         Operation.Restore,
         Operation.LoadExplore,
         Operation.LoadArchived,
+        Operation.LoadDate,
     )
 
-    val sourceList = when (state.destination) {
-        NavDestination.Explore -> state.exploreMemos
-        NavDestination.Archived -> state.archivedMemos
-        else -> state.memos
+    val filteredMemos = remember(
+        state.memos,
+        state.dateMemos,
+        state.exploreMemos,
+        state.archivedMemos,
+        state.destination,
+        state.selectedDate,
+        state.searchQuery,
+    ) {
+        MemoFeedPagination.visibleMemos(state, zone)
     }
 
-    val filteredMemos = remember(sourceList, state.destination, state.selectedDate, state.searchQuery) {
-        val tagFilter = (state.destination as? NavDestination.Tag)?.tag
-        val query = state.searchQuery.trim()
-        sourceList.filter { memo ->
-            val matchesTag = tagFilter == null || memo.tags.any {
-                it == tagFilter || it.startsWith("$tagFilter/")
-            }
-            val matchesDate = state.selectedDate == null ||
-                memo.createdAt?.atZone(zone)?.toLocalDate() == state.selectedDate
-            val matchesQuery = query.isEmpty() ||
-                memo.content.contains(query, ignoreCase = true) ||
-                memo.tags.any { it.contains(query, ignoreCase = true) }
-            matchesTag && matchesDate && matchesQuery
-        }
-    }
-
-    val nextToken = when (state.destination) {
-        NavDestination.Explore -> state.exploreNextPageToken
-        NavDestination.Archived -> state.archivedNextPageToken
-        else -> state.nextPageToken
-    }
+    val showLoadMore = MemoFeedPagination.shouldShowLoadMore(state)
 
     PullToRefreshBox(
         isRefreshing = refreshing,
@@ -763,7 +751,7 @@ private fun MemoFeedList(
                 )
             }
 
-            if (nextToken != null && state.searchQuery.isBlank() && state.selectedDate == null) {
+            if (showLoadMore) {
                 item {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
@@ -876,8 +864,13 @@ private fun MemoFeedCard(
         val imageFiles = remember(memo.attachments) {
             memo.attachments.filter { it.mimeType.startsWith("image/") }
         }
-        val cleanText = remember(memo.content) {
-            memo.content.replace(managedImages, "").trim()
+        val strippedText = remember(memo.content) {
+            memo.content.replace(managedImages, "")
+        }
+        val cleanText = remember(strippedText) { strippedText.trim() }
+        val baseLineIndex = remember(strippedText) {
+            val firstNonSpace = strippedText.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) 0 else it }
+            countLinesBefore(strippedText, firstNonSpace)
         }
 
         if (cleanText.isNotBlank()) {
@@ -885,6 +878,7 @@ private fun MemoFeedCard(
                 content = cleanText,
                 compactPreview = true,
                 fullMemoContent = memo.content,
+                baseLineIndex = baseLineIndex,
                 onTagClick = onTagClick,
                 onToggleChecklist = if (isOwn) { updated -> actions.onToggleChecklist(memo, updated) } else null,
             )
@@ -1037,12 +1031,16 @@ private fun MemoDetailScreen(
                 if (inlineMatches.isNotEmpty()) {
                     var offset = 0
                     for ((match, attachment) in inlineMatches) {
-                        val segment = memo.content.substring(offset, match.range.first).trim()
+                        val rawSegment = memo.content.substring(offset, match.range.first)
+                        val segment = rawSegment.trim()
                         if (segment.isNotEmpty()) {
+                            val leading = rawSegment.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) 0 else it }
+                            val baseLine = countLinesBefore(memo.content, offset + leading)
                             MemoMarkdownContent(
                                 content = segment,
                                 compactPreview = false,
                                 fullMemoContent = memo.content,
+                                baseLineIndex = baseLine,
                                 onTagClick = {
                                     actions.onOpenDetail(null)
                                     actions.onSelectDestination(NavDestination.Tag(it))
@@ -1061,12 +1059,16 @@ private fun MemoDetailScreen(
                         )
                         offset = match.range.last + 1
                     }
-                    val tail = memo.content.substring(offset).trim()
+                    val rawTail = memo.content.substring(offset)
+                    val tail = rawTail.trim()
                     if (tail.isNotEmpty()) {
+                        val leading = rawTail.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) 0 else it }
+                        val baseLine = countLinesBefore(memo.content, offset + leading)
                         MemoMarkdownContent(
                             content = tail,
                             compactPreview = false,
                             fullMemoContent = memo.content,
+                            baseLineIndex = baseLine,
                             onTagClick = {
                                 actions.onOpenDetail(null)
                                 actions.onSelectDestination(NavDestination.Tag(it))

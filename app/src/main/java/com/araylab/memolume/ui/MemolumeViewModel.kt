@@ -30,10 +30,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
+import java.time.ZoneId
 
 internal enum class Operation {
     Restore, Connect, Refresh, More, Disconnect, OpenEditor, CloseEditor, SaveMemo,
-    AddAttachment, OpenAttachment, DeleteMemo, LoadExplore, LoadArchived, UpdateMemoMeta,
+    AddAttachment, OpenAttachment, DeleteMemo, LoadExplore, LoadArchived, LoadDate, UpdateMemoMeta,
 }
 
 internal enum class ThemePreference { SYSTEM, LIGHT, DARK }
@@ -54,6 +55,9 @@ internal data class MemolumeState(
     val accountName: String? = null,
     val memos: List<Memo> = emptyList(),
     val nextPageToken: String? = null,
+    val dateMemos: List<Memo> = emptyList(),
+    val dateNextPageToken: String? = null,
+    val dateFilterUsesServerQuery: Boolean = false,
     val exploreMemos: List<Memo> = emptyList(),
     val exploreNextPageToken: String? = null,
     val archivedMemos: List<Memo> = emptyList(),
@@ -73,6 +77,101 @@ internal data class MemolumeState(
     val savedMemo: Boolean = false,
     val deletedMemo: Boolean = false,
 )
+
+internal data class DateLoadOutcome(
+    val timelineMemos: List<Memo>,
+    val timelineNextToken: String?,
+    val dateMemos: List<Memo>,
+    val dateNextToken: String?,
+    val usedServerQuery: Boolean,
+)
+
+internal object MemoFeedPagination {
+    fun visibleMemos(state: MemolumeState, zone: ZoneId): List<Memo> {
+        val selectedDate = state.selectedDate
+        val sourceList = when {
+            selectedDate != null -> (state.dateMemos + state.memos)
+                .distinctBy(Memo::name)
+                .sortedWith(compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt })
+            state.destination == NavDestination.Explore -> state.exploreMemos
+            state.destination == NavDestination.Archived -> state.archivedMemos
+            else -> state.memos
+        }
+        val tagFilter = if (selectedDate == null) (state.destination as? NavDestination.Tag)?.tag else null
+        val query = state.searchQuery.trim()
+        return sourceList.filter { memo ->
+            val matchesTag = tagFilter == null || memo.tags.any {
+                it == tagFilter || it.startsWith("$tagFilter/")
+            }
+            val matchesDate = selectedDate == null ||
+                memo.createdAt?.atZone(zone)?.toLocalDate() == selectedDate
+            val matchesQuery = query.isEmpty() ||
+                memo.content.contains(query, ignoreCase = true) ||
+                memo.tags.any { it.contains(query, ignoreCase = true) }
+            matchesTag && matchesDate && matchesQuery
+        }
+    }
+
+    fun activeNextPageToken(state: MemolumeState): String? = when {
+        state.selectedDate != null && state.dateFilterUsesServerQuery -> state.dateNextPageToken
+        state.selectedDate != null -> state.nextPageToken
+        state.destination == NavDestination.Explore -> state.exploreNextPageToken
+        state.destination == NavDestination.Archived -> state.archivedNextPageToken
+        else -> state.nextPageToken
+    }
+
+    fun shouldShowLoadMore(state: MemolumeState): Boolean = activeNextPageToken(state) != null
+
+    suspend fun loadDateWithFallback(
+        date: LocalDate,
+        zone: ZoneId,
+        initialTimelineMemos: List<Memo>,
+        initialTimelineNextToken: String?,
+        fetchDatePage: suspend (String?) -> com.araylab.memolume.data.MemoPage,
+        fetchTimelinePage: suspend (String) -> com.araylab.memolume.data.MemoPage,
+        maxFallbackPages: Int = 8,
+    ): DateLoadOutcome {
+        try {
+            val page = fetchDatePage(null)
+            return DateLoadOutcome(
+                timelineMemos = initialTimelineMemos,
+                timelineNextToken = initialTimelineNextToken,
+                dateMemos = page.memos.distinctBy(Memo::name),
+                dateNextToken = page.nextPageToken,
+                usedServerQuery = true,
+            )
+        } catch (error: MemosException) {
+            if (error.failure != Failure.UnsupportedServer) throw error
+        }
+
+        var accumulated = initialTimelineMemos
+        var cursor = initialTimelineNextToken
+        var pagesFetched = 0
+
+        fun hasTargetDate(list: List<Memo>): Boolean =
+            list.any { it.createdAt?.atZone(zone)?.toLocalDate() == date }
+
+        fun crossedBeforeDate(list: List<Memo>): Boolean =
+            list.any { memo ->
+                !memo.pinned && (memo.createdAt?.atZone(zone)?.toLocalDate()?.isBefore(date) == true)
+            }
+
+        while (cursor != null && pagesFetched < maxFallbackPages && !hasTargetDate(accumulated) && !crossedBeforeDate(accumulated)) {
+            val page = fetchTimelinePage(cursor)
+            accumulated = (accumulated + page.memos).distinctBy(Memo::name)
+            cursor = page.nextPageToken?.takeUnless { it == cursor }
+            pagesFetched++
+        }
+
+        return DateLoadOutcome(
+            timelineMemos = accumulated,
+            timelineNextToken = cursor,
+            dateMemos = accumulated.filter { it.createdAt?.atZone(zone)?.toLocalDate() == date },
+            dateNextToken = null,
+            usedServerQuery = false,
+        )
+    }
+}
 
 internal class MemolumeViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application
@@ -124,21 +223,34 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     }
 
     fun refresh() {
-        when (mutableState.value.destination) {
-            NavDestination.Explore -> perform(Operation.LoadExplore) { readExploreMemos() }
-            NavDestination.Archived -> perform(Operation.LoadArchived) { readArchivedMemos() }
+        val current = mutableState.value
+        when {
+            current.selectedDate != null -> {
+                val date = current.selectedDate
+                perform(Operation.Refresh) {
+                    readMemos()
+                    loadDateMemos(date)
+                }
+            }
+            current.destination == NavDestination.Explore -> perform(Operation.LoadExplore) { readExploreMemos() }
+            current.destination == NavDestination.Archived -> perform(Operation.LoadArchived) { readArchivedMemos() }
             else -> perform(Operation.Refresh) { readMemos() }
         }
     }
 
     fun loadMore() {
         val state = mutableState.value
-        when (state.destination) {
-            NavDestination.Explore -> {
+        val selectedDate = state.selectedDate
+        when {
+            selectedDate != null && state.dateFilterUsesServerQuery -> {
+                val cursor = state.dateNextPageToken ?: return
+                perform(Operation.More) { readMoreDateMemos(selectedDate, cursor) }
+            }
+            state.destination == NavDestination.Explore -> {
                 val cursor = state.exploreNextPageToken ?: return
                 perform(Operation.More) { readExploreMemos(cursor) }
             }
-            NavDestination.Archived -> {
+            state.destination == NavDestination.Archived -> {
                 val cursor = state.archivedNextPageToken ?: return
                 perform(Operation.More) { readArchivedMemos(cursor) }
             }
@@ -154,6 +266,9 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         mutableState.value = current.copy(
             destination = destination,
             selectedDate = null,
+            dateMemos = emptyList(),
+            dateNextPageToken = null,
+            dateFilterUsesServerQuery = false,
             viewingMemoName = null,
             failure = null,
             failedOperation = null,
@@ -171,8 +286,16 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         mutableState.value = current.copy(
             destination = if (next != null) NavDestination.Timeline else current.destination,
             selectedDate = next,
+            dateMemos = emptyList(),
+            dateNextPageToken = null,
+            dateFilterUsesServerQuery = false,
             viewingMemoName = null,
+            failure = null,
+            failedOperation = null,
         )
+        if (next != null) {
+            perform(Operation.LoadDate) { loadDateMemos(next) }
+        }
     }
 
     fun setSearchQuery(query: String) {
@@ -224,6 +347,8 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         mutableState.value = current.copy(
             memos = current.memos.map { if (it.name == updated.name) updated else it }
                 .sortedWith(compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }),
+            dateMemos = current.dateMemos.map { if (it.name == updated.name) updated else it }
+                .sortedWith(compareByDescending<Memo> { it.pinned }.thenByDescending { it.createdAt }),
             archivedMemos = current.archivedMemos.map { if (it.name == updated.name) updated else it },
             exploreMemos = current.exploreMemos.map { if (it.name == updated.name) updated else it },
         )
@@ -267,6 +392,7 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         client.deleteMemo(name)
         mutableState.value = current.copy(
             memos = current.memos.filterNot { it.name == name },
+            dateMemos = current.dateMemos.filterNot { it.name == name },
             archivedMemos = current.archivedMemos.filterNot { it.name == name },
             viewingMemoName = if (current.viewingMemoName == name) null else current.viewingMemoName,
             nextPageToken = null,
@@ -527,6 +653,44 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             archivedMemos = (original + page.memos).distinctBy(Memo::name),
             archivedNextPageToken = page.nextPageToken?.takeUnless { it == cursor },
         )
+    }
+
+    private suspend fun loadDateMemos(date: LocalDate) {
+        val client = api ?: return
+        val user = account ?: client.account().also { account = it }
+        val zone = ZoneId.systemDefault()
+        val current = mutableState.value
+        val outcome = MemoFeedPagination.loadDateWithFallback(
+            date = date,
+            zone = zone,
+            initialTimelineMemos = current.memos,
+            initialTimelineNextToken = current.nextPageToken,
+            fetchDatePage = { cursor -> client.listMemosByDate(user, date, zone, cursor) },
+            fetchTimelinePage = { cursor -> client.listMemos(user, cursor, archived = false) },
+        )
+        if (mutableState.value.selectedDate == date) {
+            mutableState.value = mutableState.value.copy(
+                memos = outcome.timelineMemos,
+                nextPageToken = outcome.timelineNextToken,
+                dateMemos = outcome.dateMemos,
+                dateNextPageToken = outcome.dateNextToken,
+                dateFilterUsesServerQuery = outcome.usedServerQuery,
+            )
+        }
+    }
+
+    private suspend fun readMoreDateMemos(date: LocalDate, cursor: String) {
+        val client = api ?: return
+        val user = account ?: client.account().also { account = it }
+        val zone = ZoneId.systemDefault()
+        val page = client.listMemosByDate(user, date, zone, cursor)
+        val current = mutableState.value
+        if (current.selectedDate == date) {
+            mutableState.value = current.copy(
+                dateMemos = (current.dateMemos + page.memos).distinctBy(Memo::name),
+                dateNextPageToken = page.nextPageToken?.takeUnless { it == cursor },
+            )
+        }
     }
 
     private fun perform(operation: Operation, block: suspend () -> Unit) {

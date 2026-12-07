@@ -65,9 +65,12 @@ import org.commonmark.node.SoftLineBreak
 import org.commonmark.node.StrongEmphasis
 import org.commonmark.node.Text as MdText
 import org.commonmark.node.ThematicBreak
+import org.commonmark.parser.IncludeSourceSpans
 import org.commonmark.parser.Parser
 
-private val commonmarkParser: Parser = Parser.builder().build()
+private val commonmarkParser: Parser = Parser.builder()
+    .includeSourceSpans(IncludeSourceSpans.BLOCKS)
+    .build()
 private val inlineTagRegex = Regex("""(^|\s)(#[^\s#`\[\](){}.,!?;:'"<>]+)""")
 private val checklistLineRegex = Regex("""^(\s*[-*]\s+)\[([ xX])]\s*(.*)$""")
 private val headingLineRegex = Regex("""^(#{1,3})\s+(.*)$""")
@@ -574,6 +577,7 @@ internal fun MemoMarkdownContent(
     modifier: Modifier = Modifier,
     compactPreview: Boolean = false,
     fullMemoContent: String = content,
+    baseLineIndex: Int = 0,
     onTagClick: ((String) -> Unit)? = null,
     onToggleChecklist: ((String) -> Unit)? = null,
 ) {
@@ -663,6 +667,7 @@ internal fun MemoMarkdownContent(
                             orderedStart = null,
                             palette = palette,
                             rawContent = fullMemoContent,
+                            baseLineIndex = baseLineIndex,
                             compactPreview = compactPreview,
                             onTagClick = onTagClick,
                             onToggleChecklist = onToggleChecklist,
@@ -674,6 +679,7 @@ internal fun MemoMarkdownContent(
                             orderedStart = block.markerStartNumber ?: 1,
                             palette = palette,
                             rawContent = fullMemoContent,
+                            baseLineIndex = baseLineIndex,
                             compactPreview = compactPreview,
                             onTagClick = onTagClick,
                             onToggleChecklist = onToggleChecklist,
@@ -731,6 +737,7 @@ private fun MarkdownListBlock(
     orderedStart: Int?,
     palette: MemolumePalette,
     rawContent: String,
+    baseLineIndex: Int,
     compactPreview: Boolean,
     onTagClick: ((String) -> Unit)?,
     onToggleChecklist: ((String) -> Unit)?,
@@ -743,13 +750,14 @@ private fun MarkdownListBlock(
             if (checkMatch != null && orderedStart == null) {
                 val checked = checkMatch.groupValues[1].equals("x", ignoreCase = true)
                 val label = checkMatch.groupValues[2]
+                val itemSourceLine = item.sourceSpans.firstOrNull()?.lineIndex?.let { baseLineIndex + it }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = onToggleChecklist != null) {
-                            if (onToggleChecklist != null) {
-                                toggleMatchingChecklistLine(rawContent, label, checked)?.let(onToggleChecklist)
+                        .clickable(enabled = onToggleChecklist != null && itemSourceLine != null) {
+                            if (onToggleChecklist != null && itemSourceLine != null) {
+                                toggleChecklistLineAt(rawContent, itemSourceLine)?.let(onToggleChecklist)
                             }
                         }
                         .padding(vertical = 2.dp),
@@ -810,22 +818,52 @@ private fun MarkdownListBlock(
     }
 }
 
-private fun toggleMatchingChecklistLine(content: String, label: String, currentlyChecked: Boolean): String? {
-    val lines = content.split('\n').toMutableList()
-    val targetPrefix = if (currentlyChecked) "[x]" else "[ ]"
-    val altPrefix = if (currentlyChecked) "[X]" else "[ ]"
-    val replacement = if (currentlyChecked) "[ ]" else "[x]"
-    for (i in lines.indices) {
-        val line = lines[i]
-        val match = checklistLineRegex.matchEntire(line) ?: continue
-        if (match.groupValues[3].trim() == label.trim() &&
-            (line.contains(targetPrefix) || line.contains(altPrefix))
-        ) {
-            lines[i] = line.replaceFirst(Regex("""\[[ xX]]"""), replacement)
-            return lines.joinToString("\n")
+internal data class ChecklistEntry(val lineIndex: Int, val label: String, val checked: Boolean)
+
+internal fun countLinesBefore(text: String, offset: Int): Int {
+    var count = 0
+    val limit = offset.coerceIn(0, text.length)
+    for (i in 0 until limit) {
+        if (text[i] == '\n') count++
+    }
+    return count
+}
+
+internal fun parseChecklistEntries(content: String, baseLineIndex: Int = 0): List<ChecklistEntry> {
+    val doc = commonmarkParser.parse(content)
+    val entries = mutableListOf<ChecklistEntry>()
+    fun walk(node: Node) {
+        if (node is ListItem) {
+            val rawItemText = extractPlainText(node)
+            val checkMatch = Regex("""^\[([ xX])]\s*(.*)$""").matchEntire(rawItemText.trimStart())
+            val lineIdx = node.sourceSpans.firstOrNull()?.lineIndex
+            if (checkMatch != null && lineIdx != null) {
+                entries += ChecklistEntry(
+                    lineIndex = baseLineIndex + lineIdx,
+                    label = checkMatch.groupValues[2],
+                    checked = checkMatch.groupValues[1].equals("x", ignoreCase = true),
+                )
+            }
+        }
+        var child = node.firstChild
+        while (child != null) {
+            walk(child)
+            child = child.next
         }
     }
-    return null
+    walk(doc)
+    return entries
+}
+
+internal fun toggleChecklistLineAt(content: String, lineIndex: Int): String? {
+    val lines = content.split('\n').toMutableList()
+    if (lineIndex !in lines.indices) return null
+    val line = lines[lineIndex]
+    if (checklistLineRegex.matchEntire(line) == null) return null
+    val currentlyChecked = line.contains("[x]", ignoreCase = true)
+    val replacement = if (currentlyChecked) "[ ]" else "[x]"
+    lines[lineIndex] = line.replaceFirst(Regex("""\[[ xX]]"""), replacement)
+    return lines.joinToString("\n")
 }
 
 private fun collectBlocks(root: Node): List<Node> {

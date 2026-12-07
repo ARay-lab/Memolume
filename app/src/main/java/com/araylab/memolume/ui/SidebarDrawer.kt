@@ -70,6 +70,7 @@ internal fun MemolumeSidebarSheet(
     state: MemolumeState,
     onSelectDestination: (NavDestination) -> Unit,
     onSelectDate: (LocalDate) -> Unit,
+    onLoadMore: () -> Unit = {},
     onOpenConnection: () -> Unit,
     onCycleTheme: () -> Unit,
 ) {
@@ -138,7 +139,10 @@ internal fun MemolumeSidebarSheet(
                 CalendarHeatmapCard(
                     memos = state.memos,
                     selectedDate = state.selectedDate,
+                    hasMorePages = state.nextPageToken != null,
+                    isLoadingMore = state.operation == Operation.More,
                     onSelectDate = onSelectDate,
+                    onLoadMore = onLoadMore,
                     palette = palette,
                 )
 
@@ -290,7 +294,10 @@ internal fun MemolumeSidebarSheet(
 private fun CalendarHeatmapCard(
     memos: List<Memo>,
     selectedDate: LocalDate?,
+    hasMorePages: Boolean,
+    isLoadingMore: Boolean,
     onSelectDate: (LocalDate) -> Unit,
+    onLoadMore: () -> Unit,
     palette: MemolumePalette,
 ) {
     val zone = remember { ZoneId.systemDefault() }
@@ -477,31 +484,53 @@ private fun CalendarHeatmapCard(
             }
         }
 
-        // Compact legend
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = stringResource(R.string.month_memos_count, monthTotal),
-                fontSize = 11.sp,
-                color = palette.inkMuted,
-            )
+        // Compact legend + scope indicator
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(stringResource(R.string.less), fontSize = 10.5.sp, color = palette.inkMuted)
-                listOf(palette.card, palette.heat1, palette.heat2, palette.heat3, palette.heat4).forEach { swatch ->
-                    Box(
-                        Modifier
-                            .size(9.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(swatch),
+                Text(
+                    text = if (hasMorePages) {
+                        stringResource(R.string.month_memos_loaded_count, monthTotal)
+                    } else {
+                        stringResource(R.string.month_memos_count, monthTotal)
+                    },
+                    fontSize = 11.sp,
+                    color = palette.inkMuted,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(stringResource(R.string.less), fontSize = 10.5.sp, color = palette.inkMuted)
+                    listOf(palette.card, palette.heat1, palette.heat2, palette.heat3, palette.heat4).forEach { swatch ->
+                        Box(
+                            Modifier
+                                .size(9.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(swatch),
+                        )
+                    }
+                    Text(stringResource(R.string.more), fontSize = 10.5.sp, color = palette.inkMuted)
+                }
+            }
+            if (hasMorePages) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(palette.card)
+                        .clickable(enabled = !isLoadingMore, onClick = onLoadMore)
+                        .padding(horizontal = 9.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = stringResource(if (isLoadingMore) R.string.loading_more else R.string.load_more),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.accentText,
                     )
                 }
-                Text(stringResource(R.string.more), fontSize = 10.5.sp, color = palette.inkMuted)
             }
         }
     }

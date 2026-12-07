@@ -108,6 +108,7 @@
     <string name="less">少</string>
     <string name="more">多</string>
     <string name="month_memos_count">本月 %1$d 条</string>
+    <string name="month_memos_loaded_count">已加载 · 本月 %1$d 条</string>
     <string name="memo_detail">笔记详情</string>
     <string name="linked_memos_title">关联笔记</string>
     <string name="source_mode">源码模式</string>

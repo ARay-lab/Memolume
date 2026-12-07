@@ -13,6 +13,8 @@ import java.net.URI
 import java.net.URISyntaxException
 import java.net.URLEncoder
 import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import javax.net.ssl.SSLException
 
 internal class Connection(val server: String, val token: String)
@@ -69,9 +71,15 @@ internal class MemosApi(private val connection: Connection) {
         return Account(name, label.ifBlank { name.substringAfter('/') })
     }
 
-    suspend fun listMemos(account: Account, pageToken: String?, archived: Boolean = false): MemoPage {
+    suspend fun listMemos(
+        account: Account,
+        pageToken: String?,
+        archived: Boolean = false,
+        extraFilter: String? = null,
+    ): MemoPage {
         // The resource name is validated in account(). CEL rejects JSON's escaped slash.
-        val filter = "creator == \"${account.name}\" && parent == null"
+        val baseFilter = "creator == \"${account.name}\" && parent == null"
+        val filter = if (extraFilter.isNullOrBlank()) baseFilter else "$baseFilter && $extraFilter"
         val query = buildString {
             append("pageSize=30&orderBy=").append(encode("pinned desc, create_time desc"))
             append("&state=").append(if (archived) "ARCHIVED" else "NORMAL")
@@ -96,6 +104,32 @@ internal class MemosApi(private val connection: Connection) {
             }
         }
         return MemoPage(memos, response.text("nextPageToken").ifBlank { null })
+    }
+
+    suspend fun listMemosByDate(
+        account: Account,
+        date: LocalDate,
+        zone: ZoneId,
+        pageToken: String?,
+    ): MemoPage {
+        val start = date.atStartOfDay(zone).toInstant().epochSecond
+        val end = date.plusDays(1).atStartOfDay(zone).toInstant().epochSecond
+        return try {
+            listMemos(
+                account = account,
+                pageToken = pageToken,
+                archived = false,
+                extraFilter = "created_ts >= $start && created_ts < $end",
+            )
+        } catch (error: MemosException) {
+            if (error.failure != Failure.UnsupportedServer) throw error
+            listMemos(
+                account = account,
+                pageToken = pageToken,
+                archived = false,
+                extraFilter = "display_time_after >= $start && display_time_before < $end",
+            )
+        }
     }
 
     suspend fun listExploreMemos(pageToken: String?): MemoPage {

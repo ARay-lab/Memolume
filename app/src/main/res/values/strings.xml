@@ -110,6 +110,7 @@
     <string name="less">Less</string>
     <string name="more">More</string>
     <string name="month_memos_count">%1$d memos this month</string>
+    <string name="month_memos_loaded_count">Loaded · %1$d this month</string>
     <string name="memo_detail">Note</string>
     <string name="linked_memos_title">Linked notes</string>
     <string name="source_mode">Source mode</string>
