@@ -628,7 +628,9 @@ class UiUxPolishTest {
 
     @Test
     fun realConnectionStoreIgnoresStaleProfileRefreshAfterSwitchOrDisconnect() = runBlocking {
-        val store = ConnectionStore(compose.activity.applicationContext)
+        val appContext = compose.activity.applicationContext
+        val store1 = ConnectionStore(appContext)
+        val store2 = ConnectionStore(appContext)
         val connA = Connection("https://a.memos.example", "token-a")
         val accA = Account("users/1", "UserA", "")
         val refreshedA = Account("users/1", "UserA", "/file/avatars/a.png")
@@ -637,49 +639,49 @@ class UiUxPolishTest {
 
         try {
             // 0. Matching active connection updates the persisted encrypted account cleanly.
-            store.save(connA, accA)
-            assertTrue(store.updateAccountIfMatches(connA, accA, refreshedA))
-            val updatedA = store.load()
+            store1.save(connA, accA)
+            assertTrue(store1.updateAccountIfMatches(connA, accA, refreshedA))
+            val updatedA = ConnectionStore(appContext).load()
             assertNotNull(updatedA)
             assertEquals(connA.server, updatedA?.connection?.server)
             assertEquals(connA.token, updatedA?.connection?.token)
             assertEquals(refreshedA, updatedA?.account)
 
-            // 1. Real encrypted AtomicFile persistence: pause stale refresh before file write while switching servers.
-            store.save(connA, accA)
+            // 1. Two separate ConnectionStore instances on the same encrypted AtomicFile: switch wins over stale refresh.
+            store1.save(connA, accA)
             val beforeSwitchWrite = CompletableDeferred<Unit>()
             val releaseSwitchWrite = CompletableDeferred<Unit>()
             val staleSwitchJob = launch {
                 beforeSwitchWrite.complete(Unit)
                 releaseSwitchWrite.await()
-                assertFalse(store.updateAccountIfMatches(connA, accA, refreshedA))
+                assertFalse(store1.updateAccountIfMatches(connA, accA, refreshedA))
             }
             beforeSwitchWrite.await()
-            store.save(connB, accB)
+            store2.save(connB, accB)
             releaseSwitchWrite.complete(Unit)
             staleSwitchJob.join()
-            val afterSwitch = store.load()
+            val afterSwitch = ConnectionStore(appContext).load()
             assertNotNull(afterSwitch)
             assertEquals(connB.server, afterSwitch?.connection?.server)
             assertEquals(connB.token, afterSwitch?.connection?.token)
             assertEquals(accB, afterSwitch?.account)
 
-            // 2. Real encrypted AtomicFile persistence: pause stale refresh before file write while disconnecting.
-            store.save(connA, accA)
+            // 2. Two separate ConnectionStore instances on the same encrypted AtomicFile: disconnect wins over stale refresh.
+            store1.save(connA, accA)
             val beforeClearWrite = CompletableDeferred<Unit>()
             val releaseClearWrite = CompletableDeferred<Unit>()
             val staleClearJob = launch {
                 beforeClearWrite.complete(Unit)
                 releaseClearWrite.await()
-                assertFalse(store.updateAccountIfMatches(connA, accA, refreshedA))
+                assertFalse(store1.updateAccountIfMatches(connA, accA, refreshedA))
             }
             beforeClearWrite.await()
-            store.clear()
+            store2.clear()
             releaseClearWrite.complete(Unit)
             staleClearJob.join()
-            assertNull(store.load())
+            assertNull(ConnectionStore(appContext).load())
         } finally {
-            store.clear()
+            store2.clear()
         }
     }
 

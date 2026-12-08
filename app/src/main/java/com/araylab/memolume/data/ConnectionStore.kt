@@ -11,6 +11,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -19,6 +20,7 @@ import javax.crypto.spec.GCMParameterSpec
 internal data class SavedConnection(val connection: Connection, val account: Account?)
 
 internal interface ConnectionFileIo {
+    val lockKey: String
     fun read(): ByteArray?
     fun write(bytes: ByteArray)
     fun delete()
@@ -38,7 +40,7 @@ internal class ConnectionStore internal constructor(
         codec = KeystoreConnectionCodec(),
     )
 
-    private val ioLock = Any()
+    private val ioLock: Any = lockFor(fileIo.lockKey)
 
     suspend fun load(): SavedConnection? = withContext(Dispatchers.IO) {
         synchronized(ioLock) {
@@ -90,10 +92,18 @@ internal class ConnectionStore internal constructor(
         val bytes = fileIo.read() ?: return null
         return codec.decode(bytes)
     }
+
+    private companion object {
+        private val fileLocks = ConcurrentHashMap<String, Any>()
+
+        fun lockFor(lockKey: String): Any = fileLocks.computeIfAbsent(lockKey) { Any() }
+    }
 }
 
 private class AtomicConnectionFileIo(baseFile: File) : ConnectionFileIo {
     private val file = AtomicFile(baseFile)
+    override val lockKey: String = runCatching { baseFile.canonicalFile.path }
+        .getOrElse { baseFile.absoluteFile.path }
 
     override fun read(): ByteArray? = try {
         file.readFully()

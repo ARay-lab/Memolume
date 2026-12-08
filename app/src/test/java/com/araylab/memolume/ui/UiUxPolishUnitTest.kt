@@ -560,7 +560,106 @@ class UiUxPolishUnitTest {
         assertNull(state.failure)
     }
 
+    @Test
+    fun separateConnectionStoreInstancesShareLockAcrossSwitchAndDisconnect() = runBlocking {
+        val tempDir = Files.createTempDirectory("memolume-multi-store-test").toFile()
+        try {
+            val connFile = File(tempDir, "memos-connection")
+            val codec = PlainTextConnectionCodec()
+            val connA = Connection("https://a.memos.example", "token-a")
+            val accA = Account("users/1", "UserA", "")
+            val refreshedA = Account("users/1", "UserA", "/file/avatars/a.png")
+            val connB = Connection("https://b.memos.example", "token-b")
+            val accB = Account("users/2", "UserB", "/file/avatars/b.png")
+
+            // Sub-case 1: Store 1 reads and verifies A, then pauses before writing; Store 2 switches to B.
+            run {
+                val enteredEncodeAfterVerify = CountDownLatch(1)
+                val releaseStore1 = CountDownLatch(1)
+                val store1 = ConnectionStore(
+                    fileIo = TempConnectionFileIo(connFile),
+                    codec = object : ConnectionPayloadCodec by codec {
+                        override fun encode(connection: Connection, account: Account): ByteArray {
+                            if (account == refreshedA) {
+                                enteredEncodeAfterVerify.countDown()
+                                assertTrue(releaseStore1.await(5, TimeUnit.SECONDS))
+                            }
+                            return codec.encode(connection, account)
+                        }
+                    },
+                )
+                val store2 = ConnectionStore(TempConnectionFileIo(connFile), codec)
+                store1.save(connA, accA)
+
+                val refreshJob = launch(Dispatchers.Default) {
+                    store1.updateAccountIfMatches(connA, accA, refreshedA)
+                }
+                assertTrue(enteredEncodeAfterVerify.await(5, TimeUnit.SECONDS))
+
+                val switchJob = launch(Dispatchers.Default) {
+                    store2.save(connB, accB)
+                }
+                // Give Store 2 time to contend on the shared file lock before releasing Store 1.
+                delay(40)
+                assertFalse("Store 2 must wait on the shared file lock", switchJob.isCompleted)
+
+                releaseStore1.countDown()
+                refreshJob.join()
+                switchJob.join()
+
+                val reopened = ConnectionStore(TempConnectionFileIo(connFile), codec).load()
+                assertNotNull(reopened)
+                assertEquals(connB.server, reopened?.connection?.server)
+                assertEquals(connB.token, reopened?.connection?.token)
+                assertEquals(accB, reopened?.account)
+            }
+
+            // Sub-case 2: Store 1 reads and verifies A, then pauses before writing; Store 2 disconnects (clears file).
+            run {
+                val enteredEncodeAfterVerify = CountDownLatch(1)
+                val releaseStore1 = CountDownLatch(1)
+                val store1 = ConnectionStore(
+                    fileIo = TempConnectionFileIo(connFile),
+                    codec = object : ConnectionPayloadCodec by codec {
+                        override fun encode(connection: Connection, account: Account): ByteArray {
+                            if (account == refreshedA) {
+                                enteredEncodeAfterVerify.countDown()
+                                assertTrue(releaseStore1.await(5, TimeUnit.SECONDS))
+                            }
+                            return codec.encode(connection, account)
+                        }
+                    },
+                )
+                val store2 = ConnectionStore(TempConnectionFileIo(connFile), codec)
+                store1.save(connA, accA)
+
+                val refreshJob = launch(Dispatchers.Default) {
+                    store1.updateAccountIfMatches(connA, accA, refreshedA)
+                }
+                assertTrue(enteredEncodeAfterVerify.await(5, TimeUnit.SECONDS))
+
+                val clearJob = launch(Dispatchers.Default) {
+                    store2.clear()
+                }
+                delay(40)
+                assertFalse("Store 2 clear must wait on the shared file lock", clearJob.isCompleted)
+
+                releaseStore1.countDown()
+                refreshJob.join()
+                clearJob.join()
+
+                val reopened = ConnectionStore(TempConnectionFileIo(connFile), codec).load()
+                assertNull(reopened)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
     private class TempConnectionFileIo(private val file: File) : ConnectionFileIo {
+        override val lockKey: String = runCatching { file.canonicalFile.path }
+            .getOrElse { file.absoluteFile.path }
+
         override fun read(): ByteArray? = if (file.exists()) file.readBytes() else null
 
         override fun write(bytes: ByteArray) {
