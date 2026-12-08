@@ -2,13 +2,21 @@ package com.araylab.memolume.ui
 
 import androidx.compose.ui.geometry.Offset
 import com.araylab.memolume.data.Account
+import com.araylab.memolume.data.Connection
+import com.araylab.memolume.data.ConnectionFileIo
+import com.araylab.memolume.data.ConnectionPayloadCodec
+import com.araylab.memolume.data.ConnectionStore
 import com.araylab.memolume.data.Draft
 import com.araylab.memolume.data.Memo
 import com.araylab.memolume.data.MemoPage
 import com.araylab.memolume.data.MemoVisibility
 import com.araylab.memolume.data.QuickCreateAction
+import com.araylab.memolume.data.SavedConnection
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
@@ -17,6 +25,12 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.security.GeneralSecurityException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.hypot
 
 class UiUxPolishUnitTest {
@@ -233,16 +247,21 @@ class UiUxPolishUnitTest {
                 refreshStarted.complete(Unit)
                 refreshGate.await()
             },
-            onRefreshed = { refreshed ->
+            persistAccount = { refreshed ->
                 if (refreshed != cachedWithoutAvatar && stillConnected()) {
                     savedAccounts += refreshed
-                    currentAccount = refreshed
-                    state = state.copy(
-                        account = refreshed.label,
-                        accountName = refreshed.name,
-                        accountAvatarUrl = refreshed.avatarUrl.ifBlank { null },
-                    )
+                    true
+                } else {
+                    false
                 }
+            },
+            onApplied = { refreshed ->
+                currentAccount = refreshed
+                state = state.copy(
+                    account = refreshed.label,
+                    accountName = refreshed.name,
+                    accountAvatarUrl = refreshed.avatarUrl.ifBlank { null },
+                )
             },
         )
         state = state.copy(operation = null)
@@ -295,11 +314,16 @@ class UiUxPolishUnitTest {
                 refreshStarted.complete(Unit)
                 refreshGate.await()
             },
-            onRefreshed = { refreshed ->
+            persistAccount = { refreshed ->
                 if (stillOnA()) {
                     savedAccounts += refreshed
-                    state = state.copy(accountAvatarUrl = refreshed.avatarUrl.ifBlank { null })
+                    true
+                } else {
+                    false
                 }
+            },
+            onApplied = { refreshed ->
+                state = state.copy(accountAvatarUrl = refreshed.avatarUrl.ifBlank { null })
             },
         )
         refreshStarted.await()
@@ -362,5 +386,209 @@ class UiUxPolishUnitTest {
         assertNull(inFlightOld.await())
         assertEquals("avatar-B", cache.getOrLoad(tokenB, keyB) { loadsB++; "should-not-reload" })
         assertEquals(1, loadsB)
+    }
+
+    @Test
+    fun persistedConnectionIsNotOverwrittenWhenOldRefreshPausedBeforeWriteDuringSwitchOrDisconnect() = runBlocking {
+        val tempDir = Files.createTempDirectory("memolume-conn-store-test").toFile()
+        try {
+            val connFile = File(tempDir, "memos-connection")
+            val codec = PlainTextConnectionCodec()
+            val store = ConnectionStore(TempConnectionFileIo(connFile), codec)
+
+            val connA = Connection("https://a.memos.example", "token-a")
+            val accA = Account("users/1", "UserA", "")
+            val refreshedA = Account("users/1", "UserA", "/file/avatars/a.png")
+            val connB = Connection("https://b.memos.example", "token-b")
+            val accB = Account("users/2", "UserB", "/file/avatars/b.png")
+
+            // Case 0: Matching active connection persists the refreshed avatar cleanly.
+            store.save(connA, accA)
+            assertTrue(store.updateAccountIfMatches(connA, accA, refreshedA))
+            val updatedA = store.load()
+            assertNotNull(updatedA)
+            assertEquals(connA.server, updatedA?.connection?.server)
+            assertEquals(connA.token, updatedA?.connection?.token)
+            assertEquals(refreshedA, updatedA?.account)
+
+            // Case 1: Old refresh pauses right before writing to disk while user switches to server B.
+            store.save(connA, accA)
+            val beforeSwitchWrite = CompletableDeferred<Unit>()
+            val releaseSwitchWrite = CompletableDeferred<Unit>()
+            val switchJob = launch {
+                beforeSwitchWrite.complete(Unit)
+                releaseSwitchWrite.await()
+                assertFalse(
+                    store.updateAccountIfMatches(
+                        expectedConnection = connA,
+                        expectedAccount = accA,
+                        updatedAccount = refreshedA,
+                    ),
+                )
+            }
+            beforeSwitchWrite.await()
+            store.save(connB, accB)
+            releaseSwitchWrite.complete(Unit)
+            switchJob.join()
+            val afterSwitch = store.load()
+            assertNotNull(afterSwitch)
+            assertEquals(connB.server, afterSwitch?.connection?.server)
+            assertEquals(connB.token, afterSwitch?.connection?.token)
+            assertEquals(accB, afterSwitch?.account)
+
+            // Case 2: Old refresh pauses right before writing to disk while user disconnects (clears store).
+            store.save(connA, accA)
+            val beforeDisconnectWrite = CompletableDeferred<Unit>()
+            val releaseDisconnectWrite = CompletableDeferred<Unit>()
+            val disconnectJob = launch {
+                beforeDisconnectWrite.complete(Unit)
+                releaseDisconnectWrite.await()
+                assertFalse(
+                    store.updateAccountIfMatches(
+                        expectedConnection = connA,
+                        expectedAccount = accA,
+                        updatedAccount = refreshedA,
+                    ),
+                )
+            }
+            beforeDisconnectWrite.await()
+            store.clear()
+            releaseDisconnectWrite.complete(Unit)
+            disconnectJob.join()
+            assertNull(store.load())
+
+            // Case 3: Old refresh already inside IO critical section when disconnect arrives — serialized clear still wins.
+            val enteredWrite = CountDownLatch(1)
+            val allowWriteToFinish = CountDownLatch(1)
+            var active = true
+            val gatedStore = ConnectionStore(
+                fileIo = TempConnectionFileIo(connFile),
+                codec = object : ConnectionPayloadCodec by codec {
+                    override fun encode(connection: Connection, account: Account): ByteArray {
+                        if (account == refreshedA) {
+                            enteredWrite.countDown()
+                            assertTrue(allowWriteToFinish.await(5, TimeUnit.SECONDS))
+                        }
+                        return codec.encode(connection, account)
+                    }
+                },
+            )
+            gatedStore.save(connA, accA)
+            val inFlightRefresh = launch(Dispatchers.Default) {
+                gatedStore.updateAccountIfMatches(
+                    expectedConnection = connA,
+                    expectedAccount = accA,
+                    updatedAccount = refreshedA,
+                    isStillActive = { active },
+                )
+            }
+            assertTrue(enteredWrite.await(5, TimeUnit.SECONDS))
+            val clearJob = launch(Dispatchers.Default) {
+                active = false
+                gatedStore.clear()
+            }
+            delay(30)
+            allowWriteToFinish.countDown()
+            inFlightRefresh.join()
+            clearJob.join()
+            assertNull(gatedStore.load())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun backgroundProfileRefreshStorageFailureIsRecoverableAndLeavesTimelineAndEditorUsable() = runBlocking {
+        val memo = Memo(
+            name = "memos/1",
+            content = "Timeline stays usable",
+            createdAt = null,
+            visibility = MemoVisibility.PRIVATE,
+            attachments = emptyList(),
+            location = null,
+            linkedMemos = emptyList(),
+        )
+        var state = MemolumeState(
+            server = "https://memos.example.com",
+            account = "ARay",
+            accountName = "users/1",
+            accountAvatarUrl = null,
+            memos = listOf(memo),
+        )
+        val refresher = AccountProfileRefreshCoordinator(this)
+        val saveAttempted = CompletableDeferred<Unit>()
+        var applied = false
+
+        refresher.schedule(
+            isStillActive = { true },
+            fetchAccount = { Account("users/1", "ARay", "/file/avatars/aray.png") },
+            persistAccount = {
+                saveAttempted.complete(Unit)
+                throw GeneralSecurityException("Simulated keystore failure")
+            },
+            onApplied = { applied = true },
+        )
+        saveAttempted.await()
+        yield()
+        yield()
+
+        // Failure is swallowed cleanly as recoverable; timeline and editor remain usable.
+        assertFalse(applied)
+        assertNull(state.operation)
+        assertNull(state.failure)
+        assertEquals(listOf(memo), state.memos)
+
+        state = state.copy(editor = Draft(content = "Still able to compose after background save failure"))
+        assertNotNull(state.editor)
+        assertEquals("Still able to compose after background save failure", state.editor?.content)
+
+        // IOException is also handled cleanly without crashing the scope.
+        val ioAttempted = CompletableDeferred<Unit>()
+        refresher.schedule(
+            isStillActive = { true },
+            fetchAccount = { Account("users/1", "ARay", "/file/avatars/aray.png") },
+            persistAccount = {
+                ioAttempted.complete(Unit)
+                throw IOException("Simulated disk write failure")
+            },
+            onApplied = { applied = true },
+        )
+        ioAttempted.await()
+        yield()
+        yield()
+        assertFalse(applied)
+        assertNull(state.failure)
+    }
+
+    private class TempConnectionFileIo(private val file: File) : ConnectionFileIo {
+        override fun read(): ByteArray? = if (file.exists()) file.readBytes() else null
+
+        override fun write(bytes: ByteArray) {
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }
+
+        override fun delete() {
+            if (file.exists() && !file.delete()) throw IOException("Could not delete ${file.absolutePath}")
+        }
+    }
+
+    private class PlainTextConnectionCodec : ConnectionPayloadCodec {
+        override fun encode(connection: Connection, account: Account): ByteArray =
+            listOf(connection.server, connection.token, account.name, account.label, account.avatarUrl)
+                .joinToString("\n")
+                .encodeToByteArray()
+
+        override fun decode(bytes: ByteArray): SavedConnection {
+            val parts = bytes.decodeToString().split("\n")
+            return SavedConnection(
+                connection = Connection(parts[0], parts[1]),
+                account = Account(parts[2], parts[3], parts.getOrElse(4) { "" }),
+            )
+        }
     }
 }

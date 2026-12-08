@@ -524,7 +524,8 @@ internal class AccountProfileRefreshCoordinator(
     fun schedule(
         isStillActive: () -> Boolean,
         fetchAccount: suspend () -> Account,
-        onRefreshed: suspend (Account) -> Unit,
+        persistAccount: suspend (Account) -> Boolean = { true },
+        onApplied: (Account) -> Unit,
     ) {
         activeJob?.cancel()
         activeJob = scope.launch {
@@ -537,7 +538,18 @@ internal class AccountProfileRefreshCoordinator(
             }
             ensureActive()
             if (!isStillActive()) return@launch
-            onRefreshed(refreshed)
+            val committed = try {
+                persistAccount(refreshed)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Storage or encryption errors during silent background profile refresh are recoverable.
+                return@launch
+            }
+            ensureActive()
+            if (committed && isStillActive()) {
+                onApplied(refreshed)
+            }
         }
     }
 
@@ -559,8 +571,8 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     )
     val state = mutableState.asStateFlow()
 
-    private var api: MemosApi? = null
-    private var account: Account? = null
+    @Volatile private var api: MemosApi? = null
+    @Volatile private var account: Account? = null
     private val avatarCache = AccountAvatarCache<android.graphics.Bitmap>()
     private val profileRefreshCoordinator = AccountProfileRefreshCoordinator(viewModelScope)
 
@@ -599,18 +611,25 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
                 profileRefreshCoordinator.schedule(
                     isStillActive = stillConnected,
                     fetchAccount = { client.account() },
-                    onRefreshed = { refreshed ->
-                        if (refreshed != user && stillConnected()) {
-                            store.save(connection, refreshed)
-                            if (stillConnected()) {
-                                account = refreshed
-                                mutableState.value = mutableState.value.copy(
-                                    account = refreshed.label,
-                                    accountName = refreshed.name,
-                                    accountAvatarUrl = refreshed.avatarUrl.ifBlank { null },
-                                )
-                            }
+                    persistAccount = { refreshed ->
+                        if (refreshed == user) {
+                            false
+                        } else {
+                            store.updateAccountIfMatches(
+                                expectedConnection = connection,
+                                expectedAccount = user,
+                                updatedAccount = refreshed,
+                                isStillActive = stillConnected,
+                            )
                         }
+                    },
+                    onApplied = { refreshed ->
+                        account = refreshed
+                        mutableState.value = mutableState.value.copy(
+                            account = refreshed.label,
+                            accountName = refreshed.name,
+                            accountAvatarUrl = refreshed.avatarUrl.ifBlank { null },
+                        )
                     },
                 )
             }

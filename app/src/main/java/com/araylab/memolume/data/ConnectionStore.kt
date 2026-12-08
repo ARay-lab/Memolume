@@ -18,29 +18,109 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal data class SavedConnection(val connection: Connection, val account: Account?)
 
-internal class ConnectionStore(context: Context) {
-    private val file = AtomicFile(File(context.noBackupFilesDir, "memos-connection"))
+internal interface ConnectionFileIo {
+    fun read(): ByteArray?
+    fun write(bytes: ByteArray)
+    fun delete()
+}
+
+internal interface ConnectionPayloadCodec {
+    fun encode(connection: Connection, account: Account): ByteArray
+    fun decode(bytes: ByteArray): SavedConnection
+}
+
+internal class ConnectionStore internal constructor(
+    private val fileIo: ConnectionFileIo,
+    private val codec: ConnectionPayloadCodec,
+) {
+    constructor(context: Context) : this(
+        fileIo = AtomicConnectionFileIo(File(context.noBackupFilesDir, "memos-connection")),
+        codec = KeystoreConnectionCodec(),
+    )
+
+    private val ioLock = Any()
 
     suspend fun load(): SavedConnection? = withContext(Dispatchers.IO) {
-        val encrypted = try {
-            file.readFully()
-        } catch (error: FileNotFoundException) {
-            if (file.baseFile.exists()) throw error
-            return@withContext null
+        synchronized(ioLock) {
+            loadUnlocked()
         }
-        if (encrypted.size <= ivSize) throw IOException("Invalid connection file")
-        val key = keyStore().getKey(alias, null) as? SecretKey ?: throw IOException("Missing key")
-        val cipher = Cipher.getInstance(transformation)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, encrypted, 0, ivSize))
-        val decoded = JSONObject(cipher.doFinal(encrypted, ivSize, encrypted.size - ivSize).decodeToString())
-        val connection = MemosApi.connection(decoded.getString("server"), decoded.getString("token"))
-        val account = decoded.optJSONObject("account")?.let {
-            Account(it.getString("name"), it.getString("label"), it.optString("avatarUrl", ""))
-        }
-        SavedConnection(connection, account)
     }
 
     suspend fun save(connection: Connection, account: Account) = withContext(Dispatchers.IO) {
+        synchronized(ioLock) {
+            val encoded = codec.encode(connection, account)
+            fileIo.write(encoded)
+        }
+    }
+
+    /**
+     * Atomically persists an updated account profile only if the currently persisted connection
+     * still matches [expectedConnection] and [expectedAccount], and [isStillActive] remains true
+     * inside the serialized I/O critical section.
+     */
+    suspend fun updateAccountIfMatches(
+        expectedConnection: Connection,
+        expectedAccount: Account,
+        updatedAccount: Account,
+        isStillActive: () -> Boolean = { true },
+    ): Boolean = withContext(Dispatchers.IO) {
+        synchronized(ioLock) {
+            if (!isStillActive()) return@withContext false
+            val current = loadUnlocked() ?: return@withContext false
+            if (current.connection.server != expectedConnection.server ||
+                current.connection.token != expectedConnection.token ||
+                current.account?.name != expectedAccount.name
+            ) {
+                return@withContext false
+            }
+            val encoded = codec.encode(expectedConnection, updatedAccount)
+            if (!isStillActive()) return@withContext false
+            fileIo.write(encoded)
+            true
+        }
+    }
+
+    suspend fun clear() = withContext(Dispatchers.IO) {
+        synchronized(ioLock) {
+            fileIo.delete()
+        }
+    }
+
+    private fun loadUnlocked(): SavedConnection? {
+        val bytes = fileIo.read() ?: return null
+        return codec.decode(bytes)
+    }
+}
+
+private class AtomicConnectionFileIo(baseFile: File) : ConnectionFileIo {
+    private val file = AtomicFile(baseFile)
+
+    override fun read(): ByteArray? = try {
+        file.readFully()
+    } catch (error: FileNotFoundException) {
+        if (file.baseFile.exists()) throw error
+        null
+    }
+
+    override fun write(bytes: ByteArray) {
+        val stream = file.startWrite()
+        try {
+            stream.write(bytes)
+            file.finishWrite(stream)
+        } catch (error: Exception) {
+            file.failWrite(stream)
+            throw error
+        }
+    }
+
+    override fun delete() {
+        file.delete()
+        if (file.baseFile.exists()) throw IOException("Could not clear connection")
+    }
+}
+
+private class KeystoreConnectionCodec : ConnectionPayloadCodec {
+    override fun encode(connection: Connection, account: Account): ByteArray {
         val cipher = Cipher.getInstance(transformation)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         check(cipher.iv.size == ivSize)
@@ -55,20 +135,23 @@ internal class ConnectionStore(context: Context) {
                     .put("avatarUrl", account.avatarUrl),
             )
         val encrypted = cipher.doFinal(json.toString().encodeToByteArray())
-        val stream = file.startWrite()
-        try {
-            stream.write(cipher.iv)
-            stream.write(encrypted)
-            file.finishWrite(stream)
-        } catch (error: Exception) {
-            file.failWrite(stream)
-            throw error
+        return ByteArray(cipher.iv.size + encrypted.size).apply {
+            cipher.iv.copyInto(this, destinationOffset = 0)
+            encrypted.copyInto(this, destinationOffset = cipher.iv.size)
         }
     }
 
-    suspend fun clear() = withContext(Dispatchers.IO) {
-        file.delete()
-        if (file.baseFile.exists()) throw IOException("Could not clear connection")
+    override fun decode(bytes: ByteArray): SavedConnection {
+        if (bytes.size <= ivSize) throw IOException("Invalid connection file")
+        val key = keyStore().getKey(alias, null) as? SecretKey ?: throw IOException("Missing key")
+        val cipher = Cipher.getInstance(transformation)
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, ivSize))
+        val decoded = JSONObject(cipher.doFinal(bytes, ivSize, bytes.size - ivSize).decodeToString())
+        val connection = MemosApi.connection(decoded.getString("server"), decoded.getString("token"))
+        val account = decoded.optJSONObject("account")?.let {
+            Account(it.getString("name"), it.getString("label"), it.optString("avatarUrl", ""))
+        }
+        return SavedConnection(connection, account)
     }
 
     private fun keyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

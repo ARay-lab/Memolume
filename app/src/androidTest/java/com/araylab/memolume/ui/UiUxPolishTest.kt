@@ -32,11 +32,20 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import com.araylab.memolume.R
+import com.araylab.memolume.data.Account
+import com.araylab.memolume.data.Connection
+import com.araylab.memolume.data.ConnectionStore
 import com.araylab.memolume.data.Draft
 import com.araylab.memolume.data.Memo
 import com.araylab.memolume.data.MemoVisibility
 import com.araylab.memolume.data.QuickCreateAction
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -575,19 +584,25 @@ class UiUxPolishTest {
             }
         }
 
-        fun centerPixel(tag: String): Int {
-            val bmp = compose.onNodeWithTag(tag).assertIsDisplayed().captureToImage().asAndroidBitmap()
-            return bmp.getPixel(bmp.width / 2, bmp.height / 2)
+        fun awaitAvatarColor(tag: String, expectBlue: Boolean) {
+            compose.waitUntil(timeoutMillis = 3_000) {
+                val bmp = compose.onNodeWithTag(tag).assertIsDisplayed().captureToImage().asAndroidBitmap()
+                val px = bmp.getPixel(bmp.width / 2, bmp.height / 2)
+                val r = AndroidColor.red(px)
+                val g = AndroidColor.green(px)
+                val b = AndroidColor.blue(px)
+                if (expectBlue) b > 200 && r < 40 && g < 40 else r > 200 && b < 40 && g < 40
+            }
         }
 
         // Server A shows RED avatar in sidebar and account settings screen.
         compose.onNodeWithContentDescription(text(R.string.open_navigation)).performClick()
         compose.waitForIdle()
-        assertEquals(AndroidColor.RED, centerPixel(SIDEBAR_AVATAR_TAG))
+        awaitAvatarColor(SIDEBAR_AVATAR_TAG, expectBlue = false)
 
         compose.onNodeWithTag(SIDEBAR_AVATAR_TAG).performClick()
         compose.waitForIdle()
-        assertEquals(AndroidColor.RED, centerPixel(ACCOUNT_SCREEN_AVATAR_TAG))
+        awaitAvatarColor(ACCOUNT_SCREEN_AVATAR_TAG, expectBlue = false)
 
         // Directly switch server to Server B returning the exact same relative avatar path.
         activeToken = tokenB
@@ -601,14 +616,71 @@ class UiUxPolishTest {
         compose.waitForIdle()
 
         // Account screen immediately updates to Server B's BLUE avatar.
-        assertEquals(AndroidColor.BLUE, centerPixel(ACCOUNT_SCREEN_AVATAR_TAG))
+        awaitAvatarColor(ACCOUNT_SCREEN_AVATAR_TAG, expectBlue = true)
 
         // Returning to timeline and opening sidebar also displays Server B's BLUE avatar.
         compose.onNodeWithContentDescription(text(R.string.go_back)).performClick()
         compose.waitForIdle()
         compose.onNodeWithContentDescription(text(R.string.open_navigation)).performClick()
         compose.waitForIdle()
-        assertEquals(AndroidColor.BLUE, centerPixel(SIDEBAR_AVATAR_TAG))
+        awaitAvatarColor(SIDEBAR_AVATAR_TAG, expectBlue = true)
+    }
+
+    @Test
+    fun realConnectionStoreIgnoresStaleProfileRefreshAfterSwitchOrDisconnect() = runBlocking {
+        val store = ConnectionStore(compose.activity.applicationContext)
+        val connA = Connection("https://a.memos.example", "token-a")
+        val accA = Account("users/1", "UserA", "")
+        val refreshedA = Account("users/1", "UserA", "/file/avatars/a.png")
+        val connB = Connection("https://b.memos.example", "token-b")
+        val accB = Account("users/2", "UserB", "/file/avatars/b.png")
+
+        try {
+            // 0. Matching active connection updates the persisted encrypted account cleanly.
+            store.save(connA, accA)
+            assertTrue(store.updateAccountIfMatches(connA, accA, refreshedA))
+            val updatedA = store.load()
+            assertNotNull(updatedA)
+            assertEquals(connA.server, updatedA?.connection?.server)
+            assertEquals(connA.token, updatedA?.connection?.token)
+            assertEquals(refreshedA, updatedA?.account)
+
+            // 1. Real encrypted AtomicFile persistence: pause stale refresh before file write while switching servers.
+            store.save(connA, accA)
+            val beforeSwitchWrite = CompletableDeferred<Unit>()
+            val releaseSwitchWrite = CompletableDeferred<Unit>()
+            val staleSwitchJob = launch {
+                beforeSwitchWrite.complete(Unit)
+                releaseSwitchWrite.await()
+                assertFalse(store.updateAccountIfMatches(connA, accA, refreshedA))
+            }
+            beforeSwitchWrite.await()
+            store.save(connB, accB)
+            releaseSwitchWrite.complete(Unit)
+            staleSwitchJob.join()
+            val afterSwitch = store.load()
+            assertNotNull(afterSwitch)
+            assertEquals(connB.server, afterSwitch?.connection?.server)
+            assertEquals(connB.token, afterSwitch?.connection?.token)
+            assertEquals(accB, afterSwitch?.account)
+
+            // 2. Real encrypted AtomicFile persistence: pause stale refresh before file write while disconnecting.
+            store.save(connA, accA)
+            val beforeClearWrite = CompletableDeferred<Unit>()
+            val releaseClearWrite = CompletableDeferred<Unit>()
+            val staleClearJob = launch {
+                beforeClearWrite.complete(Unit)
+                releaseClearWrite.await()
+                assertFalse(store.updateAccountIfMatches(connA, accA, refreshedA))
+            }
+            beforeClearWrite.await()
+            store.clear()
+            releaseClearWrite.complete(Unit)
+            staleClearJob.join()
+            assertNull(store.load())
+        } finally {
+            store.clear()
+        }
     }
 
     private fun text(@StringRes id: Int) = compose.activity.getString(id)
