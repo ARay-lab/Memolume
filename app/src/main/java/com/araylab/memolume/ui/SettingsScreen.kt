@@ -63,6 +63,8 @@ import com.araylab.memolume.BuildConfig
 import com.araylab.memolume.R
 import com.araylab.memolume.data.QuickCreateAction
 
+internal const val ACCOUNT_SCREEN_AVATAR_TAG = "account_screen_avatar"
+
 @Composable
 internal fun AccountSettingsScreen(
     state: MemolumeState,
@@ -147,6 +149,9 @@ internal fun AccountSettingsScreen(
                                     palette = palette,
                                     onLoadAvatar = actions.onAccountAvatar,
                                     size = 48.dp,
+                                    server = state.server,
+                                    accountName = state.accountName,
+                                    modifier = Modifier.testTag(ACCOUNT_SCREEN_AVATAR_TAG),
                                 )
                             }
                             Column(

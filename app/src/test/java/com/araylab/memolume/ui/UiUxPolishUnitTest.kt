@@ -2,12 +2,18 @@ package com.araylab.memolume.ui
 
 import androidx.compose.ui.geometry.Offset
 import com.araylab.memolume.data.Account
+import com.araylab.memolume.data.Draft
 import com.araylab.memolume.data.Memo
 import com.araylab.memolume.data.MemoPage
 import com.araylab.memolume.data.MemoVisibility
 import com.araylab.memolume.data.QuickCreateAction
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -182,5 +188,179 @@ class UiUxPolishUnitTest {
 
         assertEquals("/file/avatars/aray.png", connected.accountAvatarUrl)
         assertEquals(customActions, connected.quickCreateActions)
+    }
+
+    @Test
+    fun restoreCompletesTimelineAndAllowsOpeningEditorWhileProfileRefreshSuspends() = runBlocking {
+        val server = "https://memos.example.com"
+        val cachedWithoutAvatar = Account(name = "users/1", label = "ARay", avatarUrl = "")
+        val refreshedWithAvatar = Account(name = "users/1", label = "ARay", avatarUrl = "/file/avatars/aray.png")
+        val memo = Memo(
+            name = "memos/1",
+            content = "Restored memo",
+            createdAt = null,
+            visibility = MemoVisibility.PRIVATE,
+            attachments = emptyList(),
+            location = null,
+            linkedMemos = emptyList(),
+        )
+
+        var activeToken: Any = Any()
+        var currentAccount = cachedWithoutAvatar
+        var state = MemolumeState(
+            server = server,
+            account = cachedWithoutAvatar.label,
+            accountName = cachedWithoutAvatar.name,
+            accountAvatarUrl = null,
+            operation = Operation.Restore,
+        )
+        val savedAccounts = mutableListOf<Account>()
+        val refreshStarted = CompletableDeferred<Unit>()
+        val refreshGate = CompletableDeferred<Account>()
+        val refresher = AccountProfileRefreshCoordinator(this)
+
+        // Simulate Operation.Restore finishing timeline load and scheduling background profile refresh.
+        val restoreToken = activeToken
+        state = state.copy(memos = listOf(memo))
+        val stillConnected = {
+            activeToken === restoreToken &&
+                currentAccount == cachedWithoutAvatar &&
+                state.matchesConnection(server, cachedWithoutAvatar)
+        }
+        refresher.schedule(
+            isStillActive = stillConnected,
+            fetchAccount = {
+                refreshStarted.complete(Unit)
+                refreshGate.await()
+            },
+            onRefreshed = { refreshed ->
+                if (refreshed != cachedWithoutAvatar && stillConnected()) {
+                    savedAccounts += refreshed
+                    currentAccount = refreshed
+                    state = state.copy(
+                        account = refreshed.label,
+                        accountName = refreshed.name,
+                        accountAvatarUrl = refreshed.avatarUrl.ifBlank { null },
+                    )
+                }
+            },
+        )
+        state = state.copy(operation = null)
+
+        // Even while the profile request is still hanging, restore is not busy and editor can open immediately.
+        refreshStarted.await()
+        assertNull(state.operation)
+        assertEquals(listOf(memo), state.memos)
+
+        state = state.copy(editor = Draft(content = "Writing while profile refreshes"))
+        assertNotNull(state.editor)
+
+        // When profile refresh later finishes on the same connection, avatar updates without disturbing the editor.
+        refreshGate.complete(refreshedWithAvatar)
+        yield()
+        yield()
+        assertEquals("/file/avatars/aray.png", state.accountAvatarUrl)
+        assertEquals(listOf(refreshedWithAvatar), savedAccounts)
+        assertEquals("Writing while profile refreshes", state.editor?.content)
+    }
+
+    @Test
+    fun staleProfileRefreshDoesNotOverwriteSwitchedConnection() = runBlocking {
+        val serverA = "https://a.memos.example"
+        val serverB = "https://b.memos.example"
+        val accountA = Account(name = "users/1", label = "UserA", avatarUrl = "")
+        val accountB = Account(name = "users/2", label = "UserB", avatarUrl = "/file/avatars/b.png")
+        var activeToken: Any = Any()
+        val tokenA = activeToken
+        var currentAccount = accountA
+        var state = MemolumeState(
+            server = serverA,
+            account = accountA.label,
+            accountName = accountA.name,
+            accountAvatarUrl = null,
+        )
+        val savedAccounts = mutableListOf<Account>()
+        val refreshStarted = CompletableDeferred<Unit>()
+        val refreshGate = CompletableDeferred<Account>()
+        val refresher = AccountProfileRefreshCoordinator(this)
+
+        val stillOnA = {
+            activeToken === tokenA &&
+                currentAccount == accountA &&
+                state.matchesConnection(serverA, accountA)
+        }
+        refresher.schedule(
+            isStillActive = stillOnA,
+            fetchAccount = {
+                refreshStarted.complete(Unit)
+                refreshGate.await()
+            },
+            onRefreshed = { refreshed ->
+                if (stillOnA()) {
+                    savedAccounts += refreshed
+                    state = state.copy(accountAvatarUrl = refreshed.avatarUrl.ifBlank { null })
+                }
+            },
+        )
+        refreshStarted.await()
+
+        // Switch connection to server B before server A's profile refresh completes.
+        activeToken = Any()
+        currentAccount = accountB
+        state = state.copy(
+            server = serverB,
+            account = accountB.label,
+            accountName = accountB.name,
+            accountAvatarUrl = accountB.avatarUrl,
+        )
+
+        refreshGate.complete(Account(name = "users/1", label = "UserA", avatarUrl = "/file/avatars/a.png"))
+        yield()
+        yield()
+
+        assertTrue(savedAccounts.isEmpty())
+        assertEquals(serverB, state.server)
+        assertEquals("/file/avatars/b.png", state.accountAvatarUrl)
+    }
+
+    @Test
+    fun avatarCacheIsolatesSameRelativePathAcrossServersAndDiscardsInFlightOldResponse() = runBlocking {
+        val sharedPath = "/file/avatars/me.png"
+        val cache = AccountAvatarCache<String>()
+        val tokenA = Any()
+        val tokenB = Any()
+        val keyA = AvatarCacheKey("https://a.memos.example", "users/1", sharedPath)
+        val keyB = AvatarCacheKey("https://b.memos.example", "users/1", sharedPath)
+
+        // Initial load on server A caches A's avatar.
+        cache.reset(tokenA)
+        var loadsA = 0
+        assertEquals("avatar-A", cache.getOrLoad(tokenA, keyA) { loadsA++; "avatar-A" })
+        assertEquals("avatar-A", cache.getOrLoad(tokenA, keyA) { loadsA++; "avatar-A-again" })
+        assertEquals(1, loadsA)
+
+        // Start a slow in-flight load for another account on server A, then switch directly to server B.
+        val slowKeyA2 = AvatarCacheKey("https://a.memos.example", "users/2", sharedPath)
+        val slowStarted = CompletableDeferred<Unit>()
+        val slowGate = CompletableDeferred<String>()
+        val inFlightOld = async {
+            cache.getOrLoad(tokenA, slowKeyA2) {
+                slowStarted.complete(Unit)
+                slowGate.await()
+            }
+        }
+        slowStarted.await()
+
+        // Switch directly to server B which returns the exact same relative path.
+        cache.reset(tokenB)
+        var loadsB = 0
+        assertEquals("avatar-B", cache.getOrLoad(tokenB, keyB) { loadsB++; "avatar-B" })
+        assertEquals(1, loadsB)
+
+        // Old in-flight response finishing late must be discarded and must not overwrite server B's cache.
+        slowGate.complete("stale-avatar-A2")
+        assertNull(inFlightOld.await())
+        assertEquals("avatar-B", cache.getOrLoad(tokenB, keyB) { loadsB++; "should-not-reload" })
+        assertEquals(1, loadsB)
     }
 }

@@ -1,5 +1,7 @@
 package com.araylab.memolume.ui
 
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import androidx.activity.ComponentActivity
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Box
@@ -12,9 +14,12 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -22,6 +27,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
@@ -456,6 +462,153 @@ class UiUxPolishTest {
         multiIndicator.performClick()
         compose.waitForIdle()
         compose.onNodeWithText("完整结尾标记_UNIQUE_TAIL_MULTI").assertIsDisplayed()
+    }
+
+    @Test
+    fun issue6_accessibilityActionsTriggerVoiceImageAndCustomQuickActions() {
+        var lastOpenedQuickAction: QuickAction? = null
+        val customActions = listOf(
+            QuickCreateAction.LINK,
+            QuickCreateAction.AUDIO,
+            QuickCreateAction.IMAGE,
+            QuickCreateAction.MARKUP,
+        )
+        val state = mutableStateOf(
+            MemolumeState(
+                server = "https://memos.example.com",
+                account = "ARay",
+                accountName = "users/1",
+                quickCreateActions = customActions,
+            ),
+        )
+        compose.setContent {
+            MemolumeTheme {
+                MemolumeScreenContent(
+                    state.value,
+                    MemolumeActions(
+                        onOpenEditor = { _, quickAction ->
+                            lastOpenedQuickAction = quickAction
+                        },
+                    ),
+                )
+            }
+        }
+
+        val fab = compose.onNodeWithTag(QUICK_CAPTURE_FAB_TAG).assertIsDisplayed()
+
+        // 1. Direct semantic CustomActions on FAB trigger Voice, Image, and custom actions without dragging.
+        fun invokeCustomAction(label: String) {
+            val actions = fab.fetchSemanticsNode().config[SemanticsActions.CustomActions]
+            val target = actions.firstOrNull { it.label == label }
+            assertTrue("Expected custom accessibility action '$label' on FAB", target != null)
+            compose.runOnIdle { assertTrue(target!!.action()) }
+            compose.waitForIdle()
+        }
+
+        invokeCustomAction(text(R.string.quick_action_audio))
+        assertEquals(QuickAction.AUDIO, lastOpenedQuickAction)
+
+        invokeCustomAction(text(R.string.quick_action_image))
+        assertEquals(QuickAction.IMAGE, lastOpenedQuickAction)
+
+        invokeCustomAction(text(R.string.quick_action_link))
+        assertEquals(QuickAction.LINK, lastOpenedQuickAction)
+
+        // 2. Opening radial menu via semantic OnLongClick makes every enabled satellite independently clickable.
+        for ((action, expected) in listOf(
+            QuickCreateAction.AUDIO to QuickAction.AUDIO,
+            QuickCreateAction.IMAGE to QuickAction.IMAGE,
+            QuickCreateAction.MARKUP to QuickAction.MARKUP,
+        )) {
+            lastOpenedQuickAction = null
+            fab.performSemanticsAction(SemanticsActions.OnLongClick)
+            compose.waitForIdle()
+            compose.onNodeWithTag(QUICK_CAPTURE_MENU_TAG).assertIsDisplayed()
+            compose.onNodeWithTag("quick_action_${action.name}").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            assertEquals(expected, lastOpenedQuickAction)
+        }
+    }
+
+    @Test
+    fun issue8_switchingServersWithSameRelativeAvatarPathUpdatesAccountAndSidebarAvatars() {
+        val sharedRelativePath = "/file/avatars/me.png"
+        val redBitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(AndroidColor.RED)
+        }
+        val blueBitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(AndroidColor.BLUE)
+        }
+        val avatarCache = AccountAvatarCache<Bitmap>()
+        val tokenA = Any()
+        val tokenB = Any()
+        var activeToken: Any = tokenA
+        avatarCache.reset(tokenA)
+
+        val state = mutableStateOf(
+            MemolumeState(
+                server = "https://a.memos.example",
+                account = "UserA",
+                accountName = "users/1",
+                accountAvatarUrl = sharedRelativePath,
+            ),
+        )
+        compose.setContent {
+            MemolumeTheme {
+                MemolumeScreenContent(
+                    state.value,
+                    MemolumeActions(
+                        onAccountAvatar = { url ->
+                            val current = state.value
+                            val key = AvatarCacheKey(
+                                server = current.server.orEmpty(),
+                                accountName = current.accountName.orEmpty(),
+                                avatarUrl = url,
+                            )
+                            val token = activeToken
+                            avatarCache.getOrLoad(token, key) {
+                                if (current.server == "https://a.memos.example") redBitmap else blueBitmap
+                            }
+                        },
+                    ),
+                )
+            }
+        }
+
+        fun centerPixel(tag: String): Int {
+            val bmp = compose.onNodeWithTag(tag).assertIsDisplayed().captureToImage().asAndroidBitmap()
+            return bmp.getPixel(bmp.width / 2, bmp.height / 2)
+        }
+
+        // Server A shows RED avatar in sidebar and account settings screen.
+        compose.onNodeWithContentDescription(text(R.string.open_navigation)).performClick()
+        compose.waitForIdle()
+        assertEquals(AndroidColor.RED, centerPixel(SIDEBAR_AVATAR_TAG))
+
+        compose.onNodeWithTag(SIDEBAR_AVATAR_TAG).performClick()
+        compose.waitForIdle()
+        assertEquals(AndroidColor.RED, centerPixel(ACCOUNT_SCREEN_AVATAR_TAG))
+
+        // Directly switch server to Server B returning the exact same relative avatar path.
+        activeToken = tokenB
+        avatarCache.reset(tokenB)
+        state.value = state.value.copy(
+            server = "https://b.memos.example",
+            account = "UserB",
+            accountName = "users/1",
+            accountAvatarUrl = sharedRelativePath,
+        )
+        compose.waitForIdle()
+
+        // Account screen immediately updates to Server B's BLUE avatar.
+        assertEquals(AndroidColor.BLUE, centerPixel(ACCOUNT_SCREEN_AVATAR_TAG))
+
+        // Returning to timeline and opening sidebar also displays Server B's BLUE avatar.
+        compose.onNodeWithContentDescription(text(R.string.go_back)).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription(text(R.string.open_navigation)).performClick()
+        compose.waitForIdle()
+        assertEquals(AndroidColor.BLUE, centerPixel(SIDEBAR_AVATAR_TAG))
     }
 
     private fun text(@StringRes id: Int) = compose.activity.getString(id)

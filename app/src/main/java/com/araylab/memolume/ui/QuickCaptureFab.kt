@@ -1,5 +1,6 @@
 package com.araylab.memolume.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
@@ -14,8 +15,10 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -57,9 +60,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -306,8 +312,17 @@ internal fun QuickCaptureFabOverlay(
     )
 
     val fabDescription = stringResource(if (hasDraft) R.string.resume_draft else R.string.write_memo)
+    val openMenuLabel = stringResource(R.string.quick_actions_open_menu)
+    val closeMenuLabel = stringResource(R.string.quick_actions_close_menu)
+    val quickActionLabels = actions.map { action -> action to stringResource(action.shortLabelRes) }
+    val currentMenuOpen by rememberUpdatedState(menuOpen)
     val clampedProgress = progress.coerceIn(0f, 1f)
     val isOverlayVisible = menuOpen || progress > 0.01f
+
+    BackHandler(enabled = menuOpen) {
+        menuOpen = false
+        hoveredAction = null
+    }
 
     Box(modifier = modifier.fillMaxSize()) {
         if (isOverlayVisible) {
@@ -320,6 +335,20 @@ internal fun QuickCaptureFabOverlay(
                             Color(0xFF07090F).copy(alpha = 0.72f * clampedProgress)
                         } else {
                             Color(0xFFEEF2F9).copy(alpha = 0.64f * clampedProgress)
+                        },
+                    )
+                    .then(
+                        if (menuOpen) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClickLabel = closeMenuLabel,
+                            ) {
+                                menuOpen = false
+                                hoveredAction = null
+                            }
+                        } else {
+                            Modifier
                         },
                     ),
             )
@@ -500,6 +529,15 @@ internal fun QuickCaptureFabOverlay(
                                 },
                             )
                             .clip(CircleShape)
+                            .clickable(
+                                enabled = enabled && menuOpen,
+                                role = Role.Button,
+                                onClickLabel = label,
+                            ) {
+                                menuOpen = false
+                                hoveredAction = null
+                                currentOnSelectQuickAction(layout.action)
+                            }
                             .background(
                                 if (isHovered) {
                                     Brush.linearGradient(listOf(palette.accent, palette.accentSecondary))
@@ -622,14 +660,57 @@ internal fun QuickCaptureFabOverlay(
                 .size(56.dp)
                 .testTag(QUICK_CAPTURE_FAB_TAG)
                 .semantics {
-                    contentDescription = fabDescription
+                    contentDescription = if (menuOpen) closeMenuLabel else fabDescription
                     role = Role.Button
-                    onClick(label = fabDescription) {
-                        if (currentEnabled) {
-                            currentOnOpenEditor()
+                    onClick(label = if (menuOpen) closeMenuLabel else fabDescription) {
+                        if (!currentEnabled) {
+                            false
+                        } else if (menuOpen) {
+                            menuOpen = false
+                            hoveredAction = null
                             true
                         } else {
-                            false
+                            currentOnOpenEditor()
+                            true
+                        }
+                    }
+                    if (quickActionLabels.isNotEmpty()) {
+                        val toggleLabel = if (menuOpen) closeMenuLabel else openMenuLabel
+                        onLongClick(label = toggleLabel) {
+                            if (!currentEnabled) {
+                                false
+                            } else {
+                                menuOpen = !menuOpen
+                                if (!menuOpen) hoveredAction = null
+                                true
+                            }
+                        }
+                        customActions = buildList {
+                            add(
+                                CustomAccessibilityAction(toggleLabel) {
+                                    if (!currentEnabled) {
+                                        false
+                                    } else {
+                                        menuOpen = !menuOpen
+                                        if (!menuOpen) hoveredAction = null
+                                        true
+                                    }
+                                },
+                            )
+                            for ((action, label) in quickActionLabels) {
+                                add(
+                                    CustomAccessibilityAction(label) {
+                                        if (!currentEnabled) {
+                                            false
+                                        } else {
+                                            menuOpen = false
+                                            hoveredAction = null
+                                            currentOnSelectQuickAction(action)
+                                            true
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -637,6 +718,7 @@ internal fun QuickCaptureFabOverlay(
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         if (!currentEnabled) return@awaitEachGesture
+                        val wasOpenAtDown = currentMenuOpen
                         val longPressTimeout = viewConfiguration.longPressTimeoutMillis
                         val touchSlop = viewConfiguration.touchSlop
                         var cancelled = false
@@ -670,7 +752,12 @@ internal fun QuickCaptureFabOverlay(
                         }
 
                         if (upSeen) {
-                            currentOnOpenEditor()
+                            if (wasOpenAtDown) {
+                                menuOpen = false
+                                hoveredAction = null
+                            } else {
+                                currentOnOpenEditor()
+                            }
                             return@awaitEachGesture
                         }
                         if (cancelled) return@awaitEachGesture

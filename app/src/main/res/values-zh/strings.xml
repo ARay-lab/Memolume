@@ -147,6 +147,8 @@
     <string name="quick_actions_description">选择长按首页 + 按钮时滑选显示的新建类型。</string>
     <string name="quick_actions_min_hint">至少保留 1 项快捷新建类型。</string>
     <string name="quick_actions_drag_hint">滑动选择新建类型</string>
+    <string name="quick_actions_open_menu">快捷新建选项</string>
+    <string name="quick_actions_close_menu">关闭快捷新建选项</string>
     <string name="account_avatar">账号 %1$s</string>
     <string name="read_more">查看全文</string>
     <plurals name="more_attachments">

@@ -128,6 +128,8 @@ internal fun MemolumeSidebarSheet(
                 state.account?.let { name ->
                     SidebarAccountAvatar(
                         label = name,
+                        server = state.server,
+                        accountName = state.accountName,
                         avatarUrl = state.accountAvatarUrl,
                         palette = palette,
                         onLoadAvatar = onLoadAccountAvatar,
@@ -317,8 +319,11 @@ internal fun AccountAvatarBadge(
     onLoadAvatar: suspend (String) -> Bitmap?,
     modifier: Modifier = Modifier,
     size: Dp = 36.dp,
+    server: String? = null,
+    accountName: String? = null,
 ) {
-    val avatarBitmap by produceState<Bitmap?>(null, avatarUrl) {
+    val avatarBitmap by produceState<Bitmap?>(null, server, accountName, avatarUrl) {
+        value = null
         value = avatarUrl?.takeIf(String::isNotBlank)?.let { onLoadAvatar(it) }
     }
     val initial = remember(label) {
@@ -355,6 +360,8 @@ internal fun AccountAvatarBadge(
 @Composable
 private fun SidebarAccountAvatar(
     label: String,
+    server: String?,
+    accountName: String?,
     avatarUrl: String?,
     palette: MemolumePalette,
     onLoadAvatar: suspend (String) -> Bitmap?,
@@ -368,6 +375,8 @@ private fun SidebarAccountAvatar(
         palette = palette,
         onLoadAvatar = onLoadAvatar,
         size = 36.dp,
+        server = server,
+        accountName = accountName,
         modifier = Modifier
             .size(36.dp)
             .clip(CircleShape)
