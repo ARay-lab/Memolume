@@ -13,10 +13,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -71,6 +70,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
@@ -91,23 +91,31 @@ import com.araylab.memolume.data.MemoVisibility
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+internal val COMPACT_EDITOR_HEIGHT = 284.dp
+private val MIN_EDITOR_HEIGHT_WITH_TOOLS = 220.dp
+internal const val COMPACT_EDITOR_CONTAINER_TAG = "compact_editor_container"
+internal const val EDITOR_TEXT_FIELD_TAG = "memo_editor_text_field"
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MemoEditor(
     draft: Draft,
     state: MemolumeState,
     actions: MemolumeActions,
+    modifier: Modifier = Modifier,
     isFullScreen: Boolean = true,
+    isClosing: Boolean = false,
+    openToken: Int = 0,
     onExpandFullScreen: () -> Unit = {},
 ) {
     val palette = LocalMemolumePalette.current
-    var input by remember(draft.id) {
+    var input by remember(draft.id, openToken) {
         mutableStateOf(TextFieldValue(draft.content, TextRange(draft.content.length)))
     }
-    var focusMode by rememberSaveable(draft.id) { mutableStateOf(false) }
-    var livePreview by rememberSaveable(draft.id) { mutableStateOf(true) }
-    var sheet by rememberSaveable(draft.id) { mutableStateOf<ComposerSheet?>(null) }
-    var insertionPoint by rememberSaveable(draft.id) { mutableIntStateOf(draft.content.length) }
+    var focusMode by rememberSaveable(draft.id, openToken) { mutableStateOf(false) }
+    var livePreview by rememberSaveable(draft.id, openToken) { mutableStateOf(true) }
+    var sheet by rememberSaveable(draft.id, openToken) { mutableStateOf<ComposerSheet?>(null) }
+    var insertionPoint by rememberSaveable(draft.id, openToken) { mutableIntStateOf(draft.content.length) }
     var markupImage by remember { mutableStateOf<Bitmap?>(null) }
     var toolError by remember { mutableStateOf<Failure?>(null) }
     var showOverflow by remember { mutableStateOf(false) }
@@ -118,7 +126,7 @@ internal fun MemoEditor(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val busy = state.operation != null
-    val editable = !busy && !draft.pending
+    val editable = !busy && !draft.pending && !isClosing
 
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) {
         actions.onAddAttachments(it, null, null)
@@ -152,7 +160,8 @@ internal fun MemoEditor(
         }
     }
 
-    LaunchedEffect(draft.id, state.pendingQuickAction) {
+    LaunchedEffect(draft.id, openToken, state.pendingQuickAction, isClosing) {
+        if (isClosing) return@LaunchedEffect
         when (state.pendingQuickAction) {
             QuickAction.AUDIO -> {
                 actions.onConsumeQuickAction()
@@ -165,6 +174,26 @@ internal fun MemoEditor(
                 keyboard?.hide()
                 images.launch(arrayOf("image/*"))
             }
+            QuickAction.ATTACHMENT -> {
+                actions.onConsumeQuickAction()
+                keyboard?.hide()
+                files.launch(arrayOf("*/*"))
+            }
+            QuickAction.LINK -> {
+                actions.onConsumeQuickAction()
+                keyboard?.hide()
+                sheet = ComposerSheet.Link
+            }
+            QuickAction.MARKUP -> {
+                actions.onConsumeQuickAction()
+                keyboard?.hide()
+                sheet = ComposerSheet.Markup
+            }
+            QuickAction.LOCATION -> {
+                actions.onConsumeQuickAction()
+                keyboard?.hide()
+                sheet = ComposerSheet.Location
+            }
             QuickAction.NONE -> {
                 if (!draft.pending) {
                     focusRequester.requestFocus()
@@ -175,7 +204,7 @@ internal fun MemoEditor(
         }
     }
 
-    BackHandler {
+    BackHandler(enabled = !isClosing) {
         when {
             sheet != null -> sheet = null
             focusMode -> focusMode = false
@@ -215,10 +244,17 @@ internal fun MemoEditor(
         actions.onUpdateDraft(updatedValue.text)
     }
 
-    val editorContent: @Composable (Modifier) -> Unit = { contentModifier ->
+    val editorContent: @Composable (Modifier, Boolean) -> Unit = { contentModifier, heightConstrained ->
+        val showWritingTools = !focusMode && !heightConstrained
         Column(
             modifier = contentModifier,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(
+                when {
+                    heightConstrained -> 4.dp
+                    isFullScreen -> 10.dp
+                    else -> 8.dp
+                },
+            ),
         ) {
             // Top bar floating cleanly outside above the writing card
             Row(
@@ -231,7 +267,7 @@ internal fun MemoEditor(
                     contentDescription = stringResource(R.string.close),
                     palette = palette,
                     onClick = {
-                        if (!busy) {
+                        if (!busy && !isClosing) {
                             keyboard?.hide()
                             actions.onCloseEditor()
                         }
@@ -316,7 +352,7 @@ internal fun MemoEditor(
                     }
 
                     // Primary Save / Publish pill
-                    val canSave = !busy && draft.canSave
+                    val canSave = !busy && !isClosing && draft.canSave
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
@@ -367,7 +403,14 @@ internal fun MemoEditor(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                     ) { /* Keep clicks inside card from dismissing scrim */ }
-                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                    .padding(
+                        horizontal = 18.dp,
+                        vertical = when {
+                            heightConstrained -> 4.dp
+                            isFullScreen -> 16.dp
+                            else -> 12.dp
+                        },
+                    ),
             ) {
                 val transformed = remember(input.text, input.selection.start, palette, livePreview, focusMode) {
                     LiveMarkdownTransformation(
@@ -416,8 +459,9 @@ internal fun MemoEditor(
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = if (isFullScreen) 240.dp else 140.dp)
+                            .heightIn(min = if (isFullScreen) 240.dp else 72.dp)
                             .focusRequester(focusRequester)
+                            .testTag(EDITOR_TEXT_FIELD_TAG)
                             .padding(start = textStartPadding)
                             .drawBehind {
                                 if (livePreview) {
@@ -434,7 +478,7 @@ internal fun MemoEditor(
 
                 // Inline live attachments, linked memos & location strip
                 val hasMeta = draft.attachments.isNotEmpty() || draft.linkedMemos.isNotEmpty() || draft.location != null
-                if (hasMeta && !focusMode) {
+                if (hasMeta && showWritingTools) {
                     Spacer(Modifier.height(10.dp))
                     HorizontalDivider(color = palette.cardBorder)
                     Row(
@@ -491,7 +535,7 @@ internal fun MemoEditor(
             }
 
             // Thumb-zone floating accessory bar below card / above keyboard
-            if (!focusMode) {
+            if (showWritingTools) {
                 val barShape = RoundedCornerShape(18.dp)
                 Row(
                     modifier = Modifier
@@ -563,7 +607,7 @@ internal fun MemoEditor(
     }
 
     if (isFullScreen) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(palette.canvas)
@@ -572,6 +616,7 @@ internal fun MemoEditor(
                 .imePadding(),
             contentAlignment = Alignment.TopCenter,
         ) {
+            val heightConstrained = maxHeight - 16.dp < MIN_EDITOR_HEIGHT_WITH_TOOLS
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -583,10 +628,11 @@ internal fun MemoEditor(
                     ),
             )
             editorContent(
-                Modifier
+                modifier
                     .widthIn(max = 680.dp)
                     .fillMaxSize()
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = if (heightConstrained) 4.dp else 8.dp),
+                heightConstrained,
             )
         }
     } else {
@@ -599,28 +645,41 @@ internal fun MemoEditor(
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        enabled = !busy,
+                        enabled = !busy && !isClosing,
                     ) {
                         keyboard?.hide()
                         actions.onCloseEditor()
                     },
             )
-            // Floating buttons outside card + rounded card + floating bottom bar (3/4 height)
-            editorContent(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .widthIn(max = 680.dp)
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.75f)
+            // Keep the compact height when it fits above the keyboard. Short windows
+            // use the available height and give the writing area priority over tools.
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
                     .navigationBarsPadding()
-                    .imePadding()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-            )
+                    .imePadding(),
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                val heightConstrained = maxHeight - 16.dp < MIN_EDITOR_HEIGHT_WITH_TOOLS
+                val verticalMargin = if (heightConstrained) 4.dp else 8.dp
+                val availableHeight = (maxHeight - verticalMargin * 2).coerceAtLeast(0.dp)
+                val compactHeight = COMPACT_EDITOR_HEIGHT.coerceAtMost(availableHeight)
+                editorContent(
+                    modifier
+                        .widthIn(max = 680.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = verticalMargin)
+                        .height(compactHeight)
+                        .testTag(COMPACT_EDITOR_CONTAINER_TAG),
+                    heightConstrained,
+                )
+            }
         }
     }
 
     val closeSheet = { sheet = null }
-    when (sheet) {
+    if (!isClosing) when (sheet) {
         ComposerSheet.Location -> MemoLocationSheet(draft.location, closeSheet) {
             actions.onSetLocation(it)
             closeSheet()

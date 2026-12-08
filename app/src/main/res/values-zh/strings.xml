@@ -13,6 +13,7 @@
     <string name="connection">连接信息</string>
     <string name="disconnect">断开连接</string>
     <string name="settings">设置</string>
+    <string name="account_settings">账号与连接</string>
     <string name="open_navigation">打开导航菜单</string>
     <string name="go_back">返回</string>
     <string name="memos_connection">Memos 连接</string>
@@ -130,11 +131,28 @@
     <string name="source_mode">源码模式</string>
     <string name="live_mode">即时排版</string>
     <string name="focus_short">专注</string>
-    <string name="quick_capture_hint">记下此刻的想法…</string>
     <string name="link_search_hint">筛选近期笔记…</string>
     <string name="vis_short_private">私密</string>
     <string name="vis_short_public">公开</string>
     <string name="vis_short_protected">用户</string>
     <string name="vis_short_space">空间</string>
     <string name="expand_editor">全屏编辑</string>
+    <string name="quick_action_audio">语音</string>
+    <string name="quick_action_image">图片</string>
+    <string name="quick_action_attachment">附件</string>
+    <string name="quick_action_link">链接</string>
+    <string name="quick_action_markup">标注</string>
+    <string name="quick_action_location">位置</string>
+    <string name="quick_actions_title">快捷新建按钮</string>
+    <string name="quick_actions_description">选择长按首页 + 按钮时滑选显示的新建类型。</string>
+    <string name="quick_actions_min_hint">至少保留 1 项快捷新建类型。</string>
+    <string name="quick_actions_drag_hint">滑动选择新建类型</string>
+    <string name="quick_actions_open_menu">快捷新建选项</string>
+    <string name="quick_actions_close_menu">关闭快捷新建选项</string>
+    <string name="account_avatar">账号 %1$s</string>
+    <string name="read_more">查看全文</string>
+    <plurals name="more_attachments">
+        <item quantity="other">还有 %1$d 个附件</item>
+    </plurals>
+    <string name="pinned_memo">已置顶</string>
 </resources>

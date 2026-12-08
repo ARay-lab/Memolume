@@ -1,5 +1,6 @@
 package com.araylab.memolume.ui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -38,14 +40,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.araylab.memolume.R
@@ -65,6 +75,9 @@ private data class TagNode(
     val children: List<TagNode>,
 )
 
+internal const val SIDEBAR_AVATAR_TAG = "sidebar_account_avatar"
+internal const val SIDEBAR_SETTINGS_TAG = "sidebar_settings_button"
+
 @Composable
 internal fun MemolumeSidebarSheet(
     state: MemolumeState,
@@ -74,6 +87,7 @@ internal fun MemolumeSidebarSheet(
     onOpenConnection: () -> Unit,
     onCycleTheme: () -> Unit,
     onOpenSettings: () -> Unit = {},
+    onLoadAccountAvatar: suspend (String) -> Bitmap? = { null },
 ) {
     val palette = LocalMemolumePalette.current
     val tagTree = remember(state.memos) { buildTagTree(state.memos) }
@@ -112,21 +126,15 @@ internal fun MemolumeSidebarSheet(
                     )
                 }
                 state.account?.let { name ->
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(palette.cardSoft)
-                            .clickable(onClick = onOpenConnection)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                    ) {
-                        Text(
-                            text = name,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.inkSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    SidebarAccountAvatar(
+                        label = name,
+                        server = state.server,
+                        accountName = state.accountName,
+                        avatarUrl = state.accountAvatarUrl,
+                        palette = palette,
+                        onLoadAvatar = onLoadAccountAvatar,
+                        onClick = onOpenConnection,
+                    )
                 }
             }
 
@@ -181,14 +189,6 @@ internal fun MemolumeSidebarSheet(
                         palette = palette,
                         enabled = state.operation == null,
                         onClick = { onSelectDestination(NavDestination.Archived) },
-                    )
-                    SidebarNavItem(
-                        icon = MemolumeIcons.Settings,
-                        label = stringResource(R.string.settings),
-                        count = null,
-                        selected = false,
-                        palette = palette,
-                        onClick = onOpenSettings,
                     )
                 }
 
@@ -257,16 +257,26 @@ internal fun MemolumeSidebarSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                val settingsDesc = stringResource(R.string.settings)
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onOpenConnection)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(palette.cardSoft)
+                        .border(1.dp, palette.cardBorder, CircleShape)
+                        .clickable(onClick = onOpenSettings)
+                        .semantics {
+                            contentDescription = settingsDesc
+                            role = Role.Button
+                        }
+                        .testTag(SIDEBAR_SETTINGS_TAG),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = stringResource(R.string.connection),
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                        color = palette.inkSecondary,
+                    Icon(
+                        imageVector = MemolumeIcons.Settings,
+                        contentDescription = null,
+                        tint = palette.inkSecondary,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
                 Row(
@@ -299,6 +309,84 @@ internal fun MemolumeSidebarSheet(
             }
         }
     }
+}
+
+@Composable
+internal fun AccountAvatarBadge(
+    label: String,
+    avatarUrl: String?,
+    palette: MemolumePalette,
+    onLoadAvatar: suspend (String) -> Bitmap?,
+    modifier: Modifier = Modifier,
+    size: Dp = 36.dp,
+    server: String? = null,
+    accountName: String? = null,
+) {
+    val avatarBitmap by produceState<Bitmap?>(null, server, accountName, avatarUrl) {
+        value = null
+        value = avatarUrl?.takeIf(String::isNotBlank)?.let { onLoadAvatar(it) }
+    }
+    val initial = remember(label) {
+        label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "M"
+    }
+
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(Brush.linearGradient(listOf(palette.accent, palette.accentSecondary)))
+            .border(1.5.dp, palette.cardBorder, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = avatarBitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(size),
+            )
+        } else {
+            Text(
+                text = initial,
+                color = Color.White,
+                fontSize = if (size >= 44.dp) 18.sp else 14.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SidebarAccountAvatar(
+    label: String,
+    server: String?,
+    accountName: String?,
+    avatarUrl: String?,
+    palette: MemolumePalette,
+    onLoadAvatar: suspend (String) -> Bitmap?,
+    onClick: () -> Unit,
+) {
+    val description = stringResource(R.string.account_avatar, label)
+
+    AccountAvatarBadge(
+        label = label,
+        avatarUrl = avatarUrl,
+        palette = palette,
+        onLoadAvatar = onLoadAvatar,
+        size = 36.dp,
+        server = server,
+        accountName = accountName,
+        modifier = Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+            .semantics {
+                contentDescription = description
+                role = Role.Button
+            }
+            .testTag(SIDEBAR_AVATAR_TAG),
+    )
 }
 
 @Composable

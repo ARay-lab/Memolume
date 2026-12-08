@@ -15,6 +15,7 @@
     <string name="connection">Connection</string>
     <string name="disconnect">Disconnect</string>
     <string name="settings">Settings</string>
+    <string name="account_settings">Account &amp; Connection</string>
     <string name="open_navigation">Open navigation menu</string>
     <string name="go_back">Back</string>
     <string name="memos_connection">Memos connection</string>
@@ -132,11 +133,29 @@
     <string name="source_mode">Source mode</string>
     <string name="live_mode">Live preview</string>
     <string name="focus_short">Focus</string>
-    <string name="quick_capture_hint">Capture a thought…</string>
     <string name="link_search_hint">Filter recent notes…</string>
     <string name="vis_short_private">Private</string>
     <string name="vis_short_public">Public</string>
     <string name="vis_short_protected">Users</string>
     <string name="vis_short_space">Space</string>
     <string name="expand_editor">Full screen editor</string>
+    <string name="quick_action_audio">Voice</string>
+    <string name="quick_action_image">Image</string>
+    <string name="quick_action_attachment">File</string>
+    <string name="quick_action_link">Link</string>
+    <string name="quick_action_markup">Markup</string>
+    <string name="quick_action_location">Location</string>
+    <string name="quick_actions_title">Quick-create actions</string>
+    <string name="quick_actions_description">Choose which types appear when you long-press the + button.</string>
+    <string name="quick_actions_min_hint">Keep at least one action enabled.</string>
+    <string name="quick_actions_drag_hint">Slide to choose a type</string>
+    <string name="quick_actions_open_menu">Quick-create options</string>
+    <string name="quick_actions_close_menu">Close quick-create options</string>
+    <string name="account_avatar">Account %1$s</string>
+    <string name="read_more">Read more</string>
+    <plurals name="more_attachments">
+        <item quantity="one">+%1$d more attachment</item>
+        <item quantity="other">+%1$d more attachments</item>
+    </plurals>
+    <string name="pinned_memo">Pinned</string>
 </resources>

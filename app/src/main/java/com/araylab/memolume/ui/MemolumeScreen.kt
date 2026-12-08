@@ -5,6 +5,14 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,6 +43,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -64,6 +73,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -73,7 +83,10 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -83,12 +96,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
@@ -111,6 +127,7 @@ import com.araylab.memolume.data.Memo
 import com.araylab.memolume.data.MemoAttachment
 import com.araylab.memolume.data.MemoLocation
 import com.araylab.memolume.data.MemoVisibility
+import com.araylab.memolume.data.QuickCreateAction
 import kotlinx.coroutines.launch
 import java.io.File
 import java.time.Instant
@@ -150,6 +167,8 @@ internal data class MemolumeActions(
     val onToggleChecklist: (Memo, String) -> Unit = { _, _ -> },
     val onCycleTheme: () -> Unit = {},
     val onSetTheme: (ThemePreference) -> Unit = {},
+    val onToggleQuickCreateAction: (QuickCreateAction) -> Unit = {},
+    val onAccountAvatar: suspend (String) -> Bitmap? = { null },
     val onDisconnect: () -> Unit = {},
 )
 
@@ -189,6 +208,8 @@ internal fun MemolumeScreen(state: MemolumeState, model: MemolumeViewModel) {
             onToggleChecklist = model::toggleChecklistItem,
             onCycleTheme = model::cycleThemePreference,
             onSetTheme = model::setThemePreference,
+            onToggleQuickCreateAction = model::toggleQuickCreateAction,
+            onAccountAvatar = model::accountAvatar,
             onDisconnect = model::disconnect,
         )
     }
@@ -224,7 +245,23 @@ internal fun MemolumeScreenContent(state: MemolumeState, actions: MemolumeAction
         )
 
         val draft = state.editor
-        var editorFullScreen by rememberSaveable(draft?.id) { mutableStateOf(draft?.edit != null) }
+        var editorOpenToken by rememberSaveable { mutableIntStateOf(0) }
+        var editorFullScreen by rememberSaveable { mutableStateOf(draft?.edit != null) }
+        var wasEditorOpen by remember { mutableStateOf(false) }
+        var lastRenderedDraft by remember { mutableStateOf(draft) }
+
+        val isEditorOpen = draft != null
+        if (isEditorOpen && !wasEditorOpen) {
+            editorOpenToken++
+            editorFullScreen = draft.edit != null
+        } else if (isEditorOpen && lastRenderedDraft?.id != draft.id) {
+            editorOpenToken++
+            editorFullScreen = draft.edit != null
+        }
+        wasEditorOpen = isEditorOpen
+        if (draft != null) {
+            lastRenderedDraft = draft
+        }
 
         when {
             viewingMemo != null -> {
@@ -260,14 +297,33 @@ internal fun MemolumeScreenContent(state: MemolumeState, actions: MemolumeAction
             }
         }
 
-        if (draft != null) {
-            MemoEditor(
-                draft = draft,
-                state = state,
-                actions = actions,
-                isFullScreen = editorFullScreen,
-                onExpandFullScreen = { editorFullScreen = true },
-            )
+        AnimatedVisibility(
+            visible = draft != null,
+            enter = fadeIn(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)),
+            exit = fadeOut(animationSpec = tween(durationMillis = 180, easing = FastOutLinearInEasing)),
+        ) {
+            val activeDraft = draft ?: lastRenderedDraft
+            if (activeDraft != null) {
+                MemoEditor(
+                    draft = activeDraft,
+                    state = state,
+                    actions = actions,
+                    modifier = Modifier.animateEnterExit(
+                        enter = slideInVertically(
+                            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                            initialOffsetY = { fullHeight -> (fullHeight * 0.6f).toInt().coerceAtLeast(160) },
+                        ),
+                        exit = slideOutVertically(
+                            animationSpec = tween(durationMillis = 190, easing = FastOutLinearInEasing),
+                            targetOffsetY = { fullHeight -> (fullHeight * 0.7f).toInt().coerceAtLeast(160) },
+                        ),
+                    ),
+                    isFullScreen = editorFullScreen,
+                    isClosing = draft == null,
+                    openToken = editorOpenToken,
+                    onExpandFullScreen = { editorFullScreen = true },
+                )
+            }
         }
     }
 
@@ -454,6 +510,8 @@ internal fun ConnectionForm(
     }
 }
 
+private enum class WorkspaceSubScreen { None, Account, Settings }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainWorkspace(
@@ -464,23 +522,38 @@ private fun MainWorkspace(
     val palette = LocalMemolumePalette.current
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
-    var showConnection by rememberSaveable { mutableStateOf(false) }
     var confirmDisconnect by rememberSaveable { mutableStateOf(false) }
-    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var subScreen by rememberSaveable { mutableStateOf(WorkspaceSubScreen.None) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var quickMenuOpen by remember { mutableStateOf(false) }
+    val quickMenuBlur by animateDpAsState(
+        targetValue = if (quickMenuOpen) 10.dp else 0.dp,
+        animationSpec = tween(durationMillis = if (quickMenuOpen) 180 else 140),
+        label = "quickMenuBackdropBlur",
+    )
     val busy = state.operation != null
     val isResources = state.destination == NavDestination.Resources
 
     val workspaceState = key(state.server, state.accountName) { rememberSaveableStateHolder() }
     val workspaceContent: @Composable () -> Unit = {
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding(),
+            modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter,
         ) {
-            Column(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
+            Column(
+                Modifier
+                    .widthIn(max = 680.dp)
+                    .fillMaxSize()
+                    .then(
+                        if (quickMenuBlur > 0.2.dp) {
+                            Modifier.blur(quickMenuBlur, BlurredEdgeTreatment.Unbounded)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+            ) {
                 // Clean, noise-free AppBar (No username, no server address)
                 Row(
                     modifier = Modifier
@@ -602,55 +675,50 @@ private fun MainWorkspace(
                 }
             }
 
-            // Floating Glass Quick-Capture Dock in Thumb Zone
-            val showDock = state.account != null &&
+            // Bottom-right circular floating "+" capture button with long-press radial quick-create menu
+            val showFab = state.account != null &&
+                state.editor == null &&
                 state.destination != NavDestination.Explore &&
                 state.destination != NavDestination.Archived &&
                 state.destination != NavDestination.Resources
 
-            if (showDock) {
-                Column(
+            if (state.savedMemo || state.deletedMemo) {
+                Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .widthIn(max = 520.dp)
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .navigationBarsPadding()
+                        .padding(bottom = 26.dp)
+                        .clip(CircleShape)
+                        .background(palette.card)
+                        .border(1.dp, palette.cardBorder, CircleShape)
+                        .padding(horizontal = 14.dp, vertical = 6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 ) {
-                    if (state.savedMemo || state.deletedMemo) {
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(palette.card)
-                                .border(1.dp, palette.cardBorder, CircleShape)
-                                .padding(horizontal = 14.dp, vertical = 6.dp)
-                                .semantics { liveRegion = LiveRegionMode.Polite },
-                        ) {
-                            Text(
-                                text = stringResource(if (state.deletedMemo) R.string.memo_deleted else R.string.memo_saved),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = palette.inkSecondary,
-                            )
-                        }
-                    }
-
-                    FloatingCaptureDock(
-                        hasDraft = state.hasDraft,
-                        enabled = !busy,
-                        palette = palette,
-                        onOpenEditor = { actions.onOpenEditor(null, QuickAction.NONE) },
-                        onQuickAudio = { actions.onOpenEditor(null, QuickAction.AUDIO) },
-                        onQuickImage = { actions.onOpenEditor(null, QuickAction.IMAGE) },
+                    Text(
+                        text = stringResource(if (state.deletedMemo) R.string.memo_deleted else R.string.memo_saved),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.inkSecondary,
                     )
                 }
+            }
+
+            if (showFab) {
+                QuickCaptureFabOverlay(
+                    actions = state.quickCreateActions,
+                    hasDraft = state.hasDraft,
+                    enabled = !busy,
+                    palette = palette,
+                    onOpenEditor = { actions.onOpenEditor(null, QuickAction.NONE) },
+                    onSelectQuickAction = { chosen -> actions.onOpenEditor(null, chosen.toQuickAction()) },
+                    onMenuOpenChange = { quickMenuOpen = it },
+                )
             }
         }
     }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
-        gesturesEnabled = !showSettings,
+        gesturesEnabled = subScreen == WorkspaceSubScreen.None,
         drawerContent = {
             MemolumeSidebarSheet(
                 state = state,
@@ -664,61 +732,36 @@ private fun MainWorkspace(
                 },
                 onLoadMore = actions.onLoadMore,
                 onOpenConnection = {
-                    scope.launch { drawerState.close() }
-                    showConnection = true
+                    scope.launch {
+                        drawerState.close()
+                        subScreen = WorkspaceSubScreen.Account
+                    }
                 },
                 onCycleTheme = actions.onCycleTheme,
                 onOpenSettings = {
                     scope.launch {
                         drawerState.close()
-                        showSettings = true
+                        subScreen = WorkspaceSubScreen.Settings
                     }
                 },
+                onLoadAccountAvatar = actions.onAccountAvatar,
             )
         },
     ) {
-        if (showSettings) {
-            SettingsScreen(
-                state,
-                actions,
+        when (subScreen) {
+            WorkspaceSubScreen.Account -> AccountSettingsScreen(
+                state = state,
+                actions = actions,
                 onRequestDisconnect = { confirmDisconnect = true },
-                onBack = { showSettings = false },
+                onBack = { subScreen = WorkspaceSubScreen.None },
             )
-        } else {
-            workspaceState.SaveableStateProvider("workspace", workspaceContent)
+            WorkspaceSubScreen.Settings -> SettingsScreen(
+                state = state,
+                actions = actions,
+                onBack = { subScreen = WorkspaceSubScreen.None },
+            )
+            WorkspaceSubScreen.None -> workspaceState.SaveableStateProvider("workspace", workspaceContent)
         }
-    }
-
-    if (showConnection) {
-        AlertDialog(
-            onDismissRequest = { showConnection = false },
-            containerColor = palette.card,
-            title = { Text(stringResource(R.string.connection), color = palette.ink) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    state.account?.let {
-                        Text(it, style = MaterialTheme.typography.titleMedium, color = palette.ink)
-                    }
-                    Text(state.server.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = palette.inkSecondary)
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !busy,
-                    onClick = {
-                        showConnection = false
-                        confirmDisconnect = true
-                    },
-                ) {
-                    Text(stringResource(R.string.disconnect), color = palette.danger)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showConnection = false }) {
-                    Text(stringResource(R.string.close), color = palette.inkSecondary)
-                }
-            },
-        )
     }
 
     if (confirmDisconnect) {
@@ -822,13 +865,16 @@ private fun MemoFeedList(
                 firstItemOffset = { listState.firstVisibleItemScrollOffset },
             ),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 4.dp, bottom = if (isArchived) 24.dp else 104.dp,
+                start = 14.dp, end = 16.dp, top = 4.dp, bottom = if (isArchived) 24.dp else 96.dp,
             ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             if (state.failure != null && state.failedOperation != Operation.More) {
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(
+                        modifier = Modifier.padding(bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         ErrorText(state.failure)
                         if (state.failedOperation in setOf(
                                 Operation.Refresh, Operation.Restore, Operation.LoadExplore, Operation.LoadArchived,
@@ -880,11 +926,13 @@ private fun MemoFeedList(
                 }
             }
 
-            items(filteredMemos, key = { it.name }) { memo ->
+            itemsIndexed(filteredMemos, key = { _, it -> it.name }) { index, memo ->
                 val isOwn = state.accountName == null || memo.creator.isBlank() || memo.creator == state.accountName
                 MemoFeedCard(
                     memo = memo,
                     isExplore = isExplore,
+                    isFirst = index == 0,
+                    isLast = index == filteredMemos.lastIndex,
                     showRestore = isArchived && memo.archived && isOwn,
                     isOwn = isOwn,
                     busy = busy,
@@ -899,7 +947,7 @@ private fun MemoFeedList(
             if (showLoadMore) {
                 item {
                     Column(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         if (state.failedOperation == Operation.More) state.failure?.let { ErrorText(it) }
@@ -927,6 +975,8 @@ private fun MemoFeedList(
 private fun MemoFeedCard(
     memo: Memo,
     isExplore: Boolean,
+    isFirst: Boolean,
+    isLast: Boolean,
     showRestore: Boolean,
     isOwn: Boolean,
     busy: Boolean,
@@ -937,125 +987,373 @@ private fun MemoFeedCard(
     onDelete: () -> Unit,
 ) {
     val palette = LocalMemolumePalette.current
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(18.dp)
     val timeLabel = remember(memo.createdAt) { formatRelativeTime(memo.createdAt) }
+    val imageFiles = remember(memo.attachments) {
+        memo.attachments.filter { it.mimeType.startsWith("image/") }
+    }
+    val otherFiles = remember(memo.attachments) {
+        memo.attachments.filterNot { it.mimeType.startsWith("image/") }
+    }
+    val strippedText = remember(memo.content) {
+        memo.content.replace(managedImages, "")
+    }
+    val cleanText = remember(strippedText) { strippedText.trim() }
+    val baseLineIndex = remember(strippedText) {
+        val firstNonSpace = strippedText.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) 0 else it }
+        countLinesBefore(strippedText, firstNonSpace)
+    }
+    var markdownTruncated by remember(memo.name, cleanText) {
+        mutableStateOf(cleanText.isNotBlank() && analyzeCompactPreview(cleanText).hasStructuralTruncation)
+    }
+    val extraImages = (imageFiles.size - 2).coerceAtLeast(0)
+    val extraFiles = (otherFiles.size - 2).coerceAtLeast(0)
+    val showReadMore = markdownTruncated || extraImages > 0 || extraFiles > 0
+    val isPublic = memo.visibility == MemoVisibility.PUBLIC
 
-    Column(
+    // Timeline rail item: continuous left guide rail + node dot aligned to the outer header row
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .shadow(if (palette.isDark) 0.dp else 4.dp, shape, ambientColor = Color(0x0D0F172A))
-            .clip(shape)
-            .background(palette.card)
-            .border(1.dp, palette.cardBorder, shape)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 17.dp, vertical = 15.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        // Header row: clean timestamp (+ author only in Explore)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            if (isExplore) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(9.dp),
-                ) {
-                    AuthorAvatar(memo.creatorLabel, palette)
-                    Text(
-                        text = memo.creatorLabel,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = palette.ink,
-                    )
-                    Text(
-                        text = timeLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.inkMuted,
+            .drawBehind {
+                val railX = 8.dp.toPx()
+                val dotY = 13.dp.toPx()
+                val strokeWidth = 1.5.dp.toPx()
+                val railColor = palette.accent.copy(alpha = if (palette.isDark) 0.22f else 0.15f)
+                val dotClearance = if (memo.pinned) 8.5.dp.toPx() else 6.5.dp.toPx()
+
+                if (!isFirst && dotY - dotClearance > 0f) {
+                    drawLine(
+                        color = railColor,
+                        start = Offset(railX, 0f),
+                        end = Offset(railX, dotY - dotClearance),
+                        strokeWidth = strokeWidth,
+                        cap = StrokeCap.Round,
                     )
                 }
-            } else {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    if (memo.pinned) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(palette.accent),
+
+                val bottomStart = dotY + dotClearance
+                if (size.height > bottomStart) {
+                    if (isLast) {
+                        val fadeEnd = (size.height - 4.dp.toPx()).coerceAtLeast(bottomStart + 1f)
+                        drawLine(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(railColor, Color.Transparent),
+                                startY = bottomStart,
+                                endY = fadeEnd,
+                            ),
+                            start = Offset(railX, bottomStart),
+                            end = Offset(railX, fadeEnd),
+                            strokeWidth = strokeWidth,
+                            cap = StrokeCap.Round,
+                        )
+                    } else {
+                        drawLine(
+                            color = railColor,
+                            start = Offset(railX, bottomStart),
+                            end = Offset(railX, size.height),
+                            strokeWidth = strokeWidth,
+                            cap = StrokeCap.Round,
                         )
                     }
-                    Text(
-                        text = timeLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.inkMuted,
+                }
+
+                val dotCenter = Offset(railX, dotY)
+                when {
+                    memo.pinned -> {
+                        drawCircle(
+                            color = palette.accent.copy(alpha = if (palette.isDark) 0.24f else 0.16f),
+                            radius = 7.dp.toPx(),
+                            center = dotCenter,
+                        )
+                        drawCircle(
+                            color = palette.accent,
+                            radius = 4.dp.toPx(),
+                            center = dotCenter,
+                        )
+                    }
+                    isPublic -> {
+                        drawCircle(
+                            color = palette.accent.copy(alpha = if (palette.isDark) 0.72f else 0.62f),
+                            radius = 4.dp.toPx(),
+                            center = dotCenter,
+                        )
+                        drawCircle(
+                            color = palette.canvas,
+                            radius = 1.9.dp.toPx(),
+                            center = dotCenter,
+                        )
+                    }
+                    else -> {
+                        drawCircle(
+                            color = palette.inkMuted.copy(alpha = if (palette.isDark) 0.56f else 0.45f),
+                            radius = 3.5.dp.toPx(),
+                            center = dotCenter,
+                        )
+                    }
+                }
+            },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 24.dp, bottom = if (isLast) 2.dp else 14.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            // Outer timeline header row: timestamp, pin/visibility cues, and action menu
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 26.dp)
+                    .padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                if (isExplore) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        AuthorAvatar(memo.creatorLabel, palette, size = 22.dp)
+                        Text(
+                            text = memo.creatorLabel,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "·",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.inkMuted,
+                        )
+                        Text(
+                            text = timeLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.inkMuted,
+                        )
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = timeLabel,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.inkSecondary,
+                        )
+                        if (memo.pinned) {
+                            Text(
+                                text = "·",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.inkMuted,
+                            )
+                            Icon(
+                                imageVector = MemolumeIcons.Pin,
+                                contentDescription = stringResource(R.string.pinned_memo),
+                                tint = palette.accentText,
+                                modifier = Modifier.size(11.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.pinned_memo),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.accentText,
+                            )
+                        }
+                        if (isPublic) {
+                            Icon(
+                                imageVector = MemolumeIcons.Globe,
+                                contentDescription = stringResource(R.string.vis_short_public),
+                                tint = palette.inkMuted,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (isOwn) {
+                    MemoActionsMenu(
+                        memo = memo,
+                        busy = busy,
+                        onEdit = { actions.onOpenEditor(memo.name, QuickAction.NONE) },
+                        onTogglePin = { actions.onTogglePin(memo) },
+                        onToggleArchive = { actions.onToggleArchive(memo) },
+                        onDelete = onDelete,
+                        showArchiveAction = !showRestore,
                     )
                 }
             }
 
-            if (isOwn) {
-                MemoActionsMenu(
-                    memo = memo,
-                    busy = busy,
-                    onEdit = { actions.onOpenEditor(memo.name, QuickAction.NONE) },
-                    onTogglePin = { actions.onTogglePin(memo) },
-                    onToggleArchive = { actions.onToggleArchive(memo) },
-                    onDelete = onDelete,
-                    showArchiveAction = !showRestore,
-                )
-            }
-        }
-
-        val imageFiles = remember(memo.attachments) {
-            memo.attachments.filter { it.mimeType.startsWith("image/") }
-        }
-        val strippedText = remember(memo.content) {
-            memo.content.replace(managedImages, "")
-        }
-        val cleanText = remember(strippedText) { strippedText.trim() }
-        val baseLineIndex = remember(strippedText) {
-            val firstNonSpace = strippedText.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) 0 else it }
-            countLinesBefore(strippedText, firstNonSpace)
-        }
-
-        if (cleanText.isNotBlank()) {
-            MemoMarkdownContent(
-                content = cleanText,
-                compactPreview = true,
-                fullMemoContent = memo.content,
-                baseLineIndex = baseLineIndex,
-                onTagClick = onTagClick,
-                onToggleChecklist = if (isOwn) { updated -> actions.onToggleChecklist(memo, updated) } else null,
-            )
-        } else if (memo.attachments.isEmpty()) {
-            Text(
-                text = stringResource(R.string.empty_memo),
-                style = MaterialTheme.typography.bodyMedium,
-                color = palette.inkMuted,
-            )
-        }
-
-        if (imageFiles.isNotEmpty()) {
-            ImageAttachmentGrid(imageFiles, actions, busy)
-        }
-
-        val otherFiles = remember(memo.attachments) {
-            memo.attachments.filterNot { it.mimeType.startsWith("image/") }
-        }
-        for (attachment in otherFiles.take(2)) {
-            AttachmentRowPill(attachment, palette) { actions.onOpenAttachment(attachment) }
-        }
-
-        if (showRestore) {
-            TextButton(
-                onClick = { actions.onToggleArchive(memo) },
-                enabled = !busy,
-                modifier = Modifier.align(Alignment.End),
-                colors = ButtonDefaults.textButtonColors(contentColor = palette.accentText),
+            // Pure content card: 100% dedicated to reading, media, and compact metadata
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .shadow(
+                        elevation = when {
+                            palette.isDark -> 0.dp
+                            memo.pinned -> 6.dp
+                            else -> 3.dp
+                        },
+                        shape = shape,
+                        ambientColor = if (memo.pinned) palette.accent.copy(alpha = 0.16f) else Color(0x0E0F172A),
+                    )
+                    .clip(shape)
+                    .background(palette.card)
+                    .border(
+                        width = 1.dp,
+                        color = if (memo.pinned) {
+                            palette.accent.copy(alpha = if (palette.isDark) 0.34f else 0.24f)
+                        } else {
+                            palette.cardBorder
+                        },
+                        shape = shape,
+                    )
+                    .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                    .padding(horizontal = 15.dp, vertical = 13.dp)
+                    .testTag("memo_card_${memo.name}"),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(stringResource(R.string.unarchive_memo))
+                if (cleanText.isNotBlank()) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        MemoMarkdownContent(
+                            content = cleanText,
+                            compactPreview = true,
+                            fullMemoContent = memo.content,
+                            baseLineIndex = baseLineIndex,
+                            onTagClick = onTagClick,
+                            onToggleChecklist = if (isOwn) { updated -> actions.onToggleChecklist(memo, updated) } else null,
+                            onTruncationChanged = { markdownTruncated = it },
+                        )
+                        if (markdownTruncated) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .height(28.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(Color.Transparent, palette.card.copy(alpha = 0.94f)),
+                                        ),
+                                    ),
+                            )
+                        }
+                    }
+                } else if (memo.attachments.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.empty_memo),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.inkMuted,
+                    )
+                }
+
+                if (imageFiles.isNotEmpty()) {
+                    ImageAttachmentGrid(imageFiles, actions, busy)
+                }
+
+                for (attachment in otherFiles.take(2)) {
+                    AttachmentRowPill(attachment, palette) { actions.onOpenAttachment(attachment) }
+                }
+                if (extraFiles > 0) {
+                    Text(
+                        text = pluralStringResource(R.plurals.more_attachments, extraFiles, extraFiles),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.inkMuted,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+
+                val hasFooterMeta = memo.location != null || memo.linkedMemos.isNotEmpty()
+                if (showReadMore || hasFooterMeta) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 1.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            memo.location?.let { loc ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = MemolumeIcons.Location,
+                                        contentDescription = null,
+                                        tint = palette.inkMuted,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        text = loc.label.ifBlank { "${loc.latitude}, ${loc.longitude}" },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.inkMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 136.dp),
+                                    )
+                                }
+                            }
+                            if (memo.linkedMemos.isNotEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = MemolumeIcons.Link,
+                                        contentDescription = null,
+                                        tint = palette.inkMuted,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        text = memo.linkedMemos.size.toString(),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = palette.inkMuted,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (showReadMore) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(onClick = onClick)
+                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    .testTag("memo_card_truncated_${memo.name}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.read_more),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.accentText,
+                                )
+                                Icon(
+                                    imageVector = MemolumeIcons.ChevronRight,
+                                    contentDescription = null,
+                                    tint = palette.accentText,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (showRestore) {
+                    TextButton(
+                        onClick = { actions.onToggleArchive(memo) },
+                        enabled = !busy,
+                        modifier = Modifier.align(Alignment.End),
+                        colors = ButtonDefaults.textButtonColors(contentColor = palette.accentText),
+                    ) {
+                        Text(stringResource(R.string.unarchive_memo))
+                    }
+                }
             }
         }
     }
@@ -1460,82 +1758,6 @@ private fun ResourcesGallery(
 }
 
 @Composable
-private fun FloatingCaptureDock(
-    hasDraft: Boolean,
-    enabled: Boolean,
-    palette: MemolumePalette,
-    onOpenEditor: () -> Unit,
-    onQuickAudio: () -> Unit,
-    onQuickImage: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .shadow(if (palette.isDark) 8.dp else 14.dp, CircleShape, ambientColor = Color(0x1F18274B))
-            .clip(CircleShape)
-            .background(palette.glassSurface)
-            .border(1.dp, palette.glassBorder, CircleShape)
-            .padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = stringResource(if (hasDraft) R.string.resume_draft else R.string.quick_capture_hint),
-            style = MaterialTheme.typography.bodyMedium,
-            color = palette.inkSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).clickable(enabled = enabled, onClick = onOpenEditor).padding(vertical = 8.dp),
-        )
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(palette.cardSoft)
-                .clickable(enabled = enabled, onClick = onQuickAudio),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = MemolumeIcons.Mic,
-                contentDescription = stringResource(R.string.record_audio),
-                tint = palette.inkSecondary,
-                modifier = Modifier.size(16.dp),
-            )
-        }
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(palette.cardSoft)
-                .clickable(enabled = enabled, onClick = onQuickImage),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = MemolumeIcons.Image,
-                contentDescription = stringResource(R.string.insert_image),
-                tint = palette.inkSecondary,
-                modifier = Modifier.size(16.dp),
-            )
-        }
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(Brush.linearGradient(listOf(palette.accent, palette.accentSecondary)))
-                .clickable(enabled = enabled, onClick = onOpenEditor),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = MemolumeIcons.Plus,
-                contentDescription = stringResource(R.string.write_memo),
-                tint = Color.White,
-                modifier = Modifier.size(19.dp),
-            )
-        }
-    }
-}
-
-@Composable
 internal fun GlassIconButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     contentDescription: String?,
@@ -1561,16 +1783,25 @@ internal fun GlassIconButton(
 }
 
 @Composable
-private fun AuthorAvatar(label: String, palette: MemolumePalette) {
+private fun AuthorAvatar(
+    label: String,
+    palette: MemolumePalette,
+    size: androidx.compose.ui.unit.Dp = 26.dp,
+) {
     val initial = label.firstOrNull()?.uppercaseChar()?.toString() ?: "M"
     Box(
         modifier = Modifier
-            .size(26.dp)
-            .clip(RoundedCornerShape(9.dp))
+            .size(size)
+            .clip(RoundedCornerShape(if (size <= 22.dp) 7.dp else 9.dp))
             .background(Brush.linearGradient(listOf(palette.accent, palette.accentSecondary))),
         contentAlignment = Alignment.Center,
     ) {
-        Text(initial, color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+        Text(
+            text = initial,
+            color = Color.White,
+            fontSize = if (size <= 22.dp) 10.5.sp else 11.5.sp,
+            fontWeight = FontWeight.Bold,
+        )
     }
 }
 
@@ -1595,16 +1826,35 @@ private fun ImageAttachmentGrid(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
+            val extraCount = (images.size - 2).coerceAtLeast(0)
             images.take(2).forEachIndexed { idx, img ->
-                AttachmentImage(
-                    attachment = img,
-                    actions = actions,
-                    busy = busy,
+                Box(
                     modifier = Modifier
                         .weight(if (idx == 0) 1.3f else 1f)
                         .heightIn(min = 112.dp, max = 140.dp)
                         .clip(RoundedCornerShape(14.dp)),
-                )
+                ) {
+                    AttachmentImage(
+                        attachment = img,
+                        actions = actions,
+                        busy = busy,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (idx == 1 && extraCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.44f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "+$extraCount",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White,
+                            )
+                        }
+                    }
+                }
             }
         }
     }

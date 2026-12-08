@@ -7,10 +7,14 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -20,6 +24,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -571,6 +577,55 @@ private inline fun emitPlainWithTags(
     }
 }
 
+internal const val COMPACT_PREVIEW_MAX_BLOCKS = 4
+internal const val COMPACT_PREVIEW_MAX_LIST_ITEMS = 4
+internal const val COMPACT_PREVIEW_MAX_CODE_LINES = 5
+
+internal data class CompactPreviewSummary(
+    val totalBlocks: Int,
+    val displayedBlocks: Int,
+    val hasDroppedBlocks: Boolean,
+    val hasDroppedListItems: Boolean,
+    val hasTruncatedCodeBlock: Boolean,
+) {
+    val hasStructuralTruncation: Boolean
+        get() = hasDroppedBlocks || hasDroppedListItems || hasTruncatedCodeBlock
+}
+
+internal fun analyzeCompactPreview(content: String): CompactPreviewSummary {
+    val document = commonmarkParser.parse(content)
+    val blocks = collectBlocks(document)
+    val displayed = blocks.take(COMPACT_PREVIEW_MAX_BLOCKS)
+    var droppedItems = false
+    var truncatedCode = false
+    for (block in displayed) {
+        when (block) {
+            is BulletList, is OrderedList -> {
+                if (collectChildren<ListItem>(block).size > COMPACT_PREVIEW_MAX_LIST_ITEMS) {
+                    droppedItems = true
+                }
+            }
+            is FencedCodeBlock -> {
+                if (block.literal.trimEnd('\n').lineSequence().count() > COMPACT_PREVIEW_MAX_CODE_LINES) {
+                    truncatedCode = true
+                }
+            }
+            is IndentedCodeBlock -> {
+                if (block.literal.trimEnd('\n').lineSequence().count() > COMPACT_PREVIEW_MAX_CODE_LINES) {
+                    truncatedCode = true
+                }
+            }
+        }
+    }
+    return CompactPreviewSummary(
+        totalBlocks = blocks.size,
+        displayedBlocks = displayed.size,
+        hasDroppedBlocks = blocks.size > COMPACT_PREVIEW_MAX_BLOCKS,
+        hasDroppedListItems = droppedItems,
+        hasTruncatedCodeBlock = truncatedCode,
+    )
+}
+
 @Composable
 internal fun MemoMarkdownContent(
     content: String,
@@ -580,33 +635,68 @@ internal fun MemoMarkdownContent(
     baseLineIndex: Int = 0,
     onTagClick: ((String) -> Unit)? = null,
     onToggleChecklist: ((String) -> Unit)? = null,
+    onTruncationChanged: ((Boolean) -> Unit)? = null,
 ) {
     val palette = LocalMemolumePalette.current
     val document = remember(content) { commonmarkParser.parse(content) }
     val blocks = remember(document) { collectBlocks(document) }
-    val displayedBlocks = if (compactPreview) blocks.take(4) else blocks
+    val displayedBlocks = if (compactPreview) blocks.take(COMPACT_PREVIEW_MAX_BLOCKS) else blocks
+    val summary = remember(content, compactPreview) {
+        if (compactPreview) analyzeCompactPreview(content) else null
+    }
+    val visualOverflows = remember(content, compactPreview) { mutableStateMapOf<String, Boolean>() }
+    val isTruncated = compactPreview && (
+        (summary?.hasStructuralTruncation == true) ||
+            visualOverflows.values.any { it }
+        )
+
+    LaunchedEffect(isTruncated, onTruncationChanged) {
+        onTruncationChanged?.invoke(isTruncated)
+    }
+
+    val paragraphMaxLines = when {
+        !compactPreview -> Int.MAX_VALUE
+        displayedBlocks.size == 1 -> 6
+        displayedBlocks.size == 2 -> 4
+        else -> 3
+    }
 
     val body = @Composable {
-        Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(if (compactPreview) 6.dp else 8.dp),
+        ) {
             displayedBlocks.forEachIndexed { index, block ->
                 when (block) {
                     is Heading -> {
-                        val size = when (block.level) {
-                            1 -> 20.sp
-                            2 -> 17.5.sp
-                            else -> 16.sp
+                        val size = if (compactPreview) {
+                            when (block.level) {
+                                1 -> 18.5.sp
+                                2 -> 16.5.sp
+                                else -> 15.5.sp
+                            }
+                        } else {
+                            when (block.level) {
+                                1 -> 20.sp
+                                2 -> 17.5.sp
+                                else -> 16.sp
+                            }
                         }
+                        val weight = if (block.level == 1) FontWeight.Bold else FontWeight.SemiBold
                         val annotated = buildInlineAnnotated(block, palette, onTagClick)
                         Text(
                             text = annotated,
                             style = MaterialTheme.typography.titleMedium.copy(
                                 fontSize = size,
                                 lineHeight = size * 1.32f,
-                                fontWeight = FontWeight.Bold,
+                                fontWeight = weight,
                                 color = palette.ink,
                             ),
                             maxLines = if (compactPreview) 2 else Int.MAX_VALUE,
                             overflow = TextOverflow.Ellipsis,
+                            onTextLayout = { result ->
+                                if (compactPreview) visualOverflows["h_$index"] = result.hasVisualOverflow
+                            },
                         )
                     }
                     is Paragraph -> {
@@ -614,9 +704,20 @@ internal fun MemoMarkdownContent(
                         if (annotated.isNotEmpty()) {
                             Text(
                                 text = annotated,
-                                style = MaterialTheme.typography.bodyLarge.copy(color = palette.ink),
-                                maxLines = if (compactPreview && index == displayedBlocks.lastIndex) 5 else Int.MAX_VALUE,
+                                style = if (compactPreview) {
+                                    MaterialTheme.typography.bodyLarge.copy(
+                                        fontSize = 15.sp,
+                                        lineHeight = 23.sp,
+                                        color = palette.ink,
+                                    )
+                                } else {
+                                    MaterialTheme.typography.bodyLarge.copy(color = palette.ink)
+                                },
+                                maxLines = paragraphMaxLines,
                                 overflow = TextOverflow.Ellipsis,
+                                onTextLayout = { result ->
+                                    if (compactPreview) visualOverflows["p_$index"] = result.hasVisualOverflow
+                                },
                             )
                         }
                     }
@@ -634,12 +735,17 @@ internal fun MemoMarkdownContent(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(palette.cardSoft)
-                                .padding(start = 14.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
+                                .padding(start = 12.dp, end = 12.dp, top = 9.dp, bottom = 9.dp),
                         ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                modifier = Modifier.height(IntrinsicSize.Min),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
                                 Box(
                                     Modifier
-                                        .size(width = 3.dp, height = 22.dp)
+                                        .width(3.dp)
+                                        .fillMaxHeight()
+                                        .padding(vertical = 2.dp)
                                         .clip(RoundedCornerShape(99.dp))
                                         .background(palette.accent),
                                 )
@@ -647,19 +753,36 @@ internal fun MemoMarkdownContent(
                                     text = quoteText,
                                     style = MaterialTheme.typography.bodyMedium.copy(
                                         color = palette.inkSecondary,
-                                        lineHeight = 22.sp,
+                                        lineHeight = 21.sp,
                                     ),
                                     maxLines = if (compactPreview) 3 else Int.MAX_VALUE,
                                     overflow = TextOverflow.Ellipsis,
+                                    onTextLayout = { result ->
+                                        if (compactPreview) visualOverflows["q_$index"] = result.hasVisualOverflow
+                                    },
                                 )
                             }
                         }
                     }
                     is FencedCodeBlock -> {
-                        CodeBlockCard(block.literal.trimEnd('\n'), palette, compactPreview)
+                        CodeBlockCard(
+                            code = block.literal.trimEnd('\n'),
+                            palette = palette,
+                            compactPreview = compactPreview,
+                            onOverflow = { overflow ->
+                                if (compactPreview) visualOverflows["c_$index"] = overflow
+                            },
+                        )
                     }
                     is IndentedCodeBlock -> {
-                        CodeBlockCard(block.literal.trimEnd('\n'), palette, compactPreview)
+                        CodeBlockCard(
+                            code = block.literal.trimEnd('\n'),
+                            palette = palette,
+                            compactPreview = compactPreview,
+                            onOverflow = { overflow ->
+                                if (compactPreview) visualOverflows["c_$index"] = overflow
+                            },
+                        )
                     }
                     is BulletList -> {
                         MarkdownListBlock(
@@ -671,6 +794,9 @@ internal fun MemoMarkdownContent(
                             compactPreview = compactPreview,
                             onTagClick = onTagClick,
                             onToggleChecklist = onToggleChecklist,
+                            onItemOverflow = { itemIndex, overflow ->
+                                if (compactPreview) visualOverflows["bl_${index}_$itemIndex"] = overflow
+                            },
                         )
                     }
                     is OrderedList -> {
@@ -683,6 +809,9 @@ internal fun MemoMarkdownContent(
                             compactPreview = compactPreview,
                             onTagClick = onTagClick,
                             onToggleChecklist = onToggleChecklist,
+                            onItemOverflow = { itemIndex, overflow ->
+                                if (compactPreview) visualOverflows["ol_${index}_$itemIndex"] = overflow
+                            },
                         )
                     }
                     is ThematicBreak -> {
@@ -707,7 +836,12 @@ internal fun MemoMarkdownContent(
 }
 
 @Composable
-private fun CodeBlockCard(code: String, palette: MemolumePalette, compactPreview: Boolean) {
+private fun CodeBlockCard(
+    code: String,
+    palette: MemolumePalette,
+    compactPreview: Boolean,
+    onOverflow: (Boolean) -> Unit = {},
+) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -725,8 +859,9 @@ private fun CodeBlockCard(code: String, palette: MemolumePalette, compactPreview
                 lineHeight = 19.sp,
                 color = palette.ink,
             ),
-            maxLines = if (compactPreview) 5 else Int.MAX_VALUE,
+            maxLines = if (compactPreview) COMPACT_PREVIEW_MAX_CODE_LINES else Int.MAX_VALUE,
             overflow = TextOverflow.Ellipsis,
+            onTextLayout = { result -> onOverflow(result.hasVisualOverflow) },
         )
     }
 }
@@ -741,9 +876,10 @@ private fun MarkdownListBlock(
     compactPreview: Boolean,
     onTagClick: ((String) -> Unit)?,
     onToggleChecklist: ((String) -> Unit)?,
+    onItemOverflow: (Int, Boolean) -> Unit = { _, _ -> },
 ) {
-    val visibleItems = if (compactPreview) items.take(4) else items
-    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+    val visibleItems = if (compactPreview) items.take(COMPACT_PREVIEW_MAX_LIST_ITEMS) else items
+    Column(verticalArrangement = Arrangement.spacedBy(if (compactPreview) 5.dp else 7.dp)) {
         visibleItems.forEachIndexed { idx, item ->
             val rawItemText = extractPlainText(item)
             val checkMatch = Regex("""^\[([ xX])]\s*(.*)$""").matchEntire(rawItemText.trimStart())
@@ -792,6 +928,9 @@ private fun MarkdownListBlock(
                             color = if (checked) palette.inkMuted else palette.ink,
                             textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
                         ),
+                        maxLines = if (compactPreview) 2 else Int.MAX_VALUE,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { result -> onItemOverflow(idx, result.hasVisualOverflow) },
                     )
                 }
             } else {
@@ -811,6 +950,9 @@ private fun MarkdownListBlock(
                     Text(
                         text = buildInlineAnnotated(item, palette, onTagClick),
                         style = MaterialTheme.typography.bodyMedium.copy(color = palette.ink),
+                        maxLines = if (compactPreview) 2 else Int.MAX_VALUE,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { result -> onItemOverflow(idx, result.hasVisualOverflow) },
                     )
                 }
             }

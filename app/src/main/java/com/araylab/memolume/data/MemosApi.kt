@@ -18,7 +18,7 @@ import java.time.ZoneId
 import javax.net.ssl.SSLException
 
 internal class Connection(val server: String, val token: String)
-internal data class Account(val name: String, val label: String)
+internal data class Account(val name: String, val label: String, val avatarUrl: String = "")
 internal data class Memo(
     val name: String,
     val content: String,
@@ -74,7 +74,8 @@ internal class MemosApi(private val connection: Connection) {
         val name = user.optString("name")
         if (!userPattern.matches(name)) throw MemosException(Failure.UnsupportedServer)
         val label = user.text("displayName").ifBlank { user.text("username") }
-        return Account(name, label.ifBlank { name.substringAfter('/') })
+        val avatarUrl = user.text("avatarUrl")
+        return Account(name, label.ifBlank { name.substringAfter('/') }, avatarUrl)
     }
 
     suspend fun listAttachments(account: Account, pageToken: String?): AttachmentPage {
@@ -451,6 +452,57 @@ internal class MemosApi(private val connection: Connection) {
         val stripped = content.replace(fencedCodePattern, "")
         val inlineTags = inlineTagPattern.findAll(stripped).map { it.groupValues[1] }.toList()
         return (apiTags + inlineTags).map { it.trim('/') }.filter(String::isNotBlank).distinct()
+    }
+
+    suspend fun downloadAvatar(avatarUrl: String): ByteArray? = withContext(Dispatchers.IO) {
+        val raw = avatarUrl.trim()
+        if (raw.isEmpty()) return@withContext null
+        if (raw.startsWith("data:image/", ignoreCase = true)) {
+            val base64Index = raw.indexOf(";base64,", ignoreCase = true)
+            if (base64Index < 0) return@withContext null
+            return@withContext runCatching {
+                Base64.decode(raw.substring(base64Index + ";base64,".length), Base64.DEFAULT)
+            }.getOrNull()
+        }
+        val targetUri = runCatching {
+            when {
+                raw.startsWith("/") -> URI.create(connection.server + raw)
+                raw.startsWith("https://", ignoreCase = true) -> URI.create(raw)
+                else -> null
+            }
+        }.getOrNull() ?: return@withContext null
+        val serverUri = runCatching { URI.create(connection.server) }.getOrNull()
+        val sameOrigin = serverUri != null &&
+            targetUri.scheme.equals(serverUri.scheme, ignoreCase = true) &&
+            targetUri.rawAuthority == serverUri.rawAuthority
+        val request = (targetUri.toURL().openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            useCaches = false
+            connectTimeout = 8_000
+            readTimeout = 10_000
+            if (sameOrigin) setRequestProperty("Authorization", "Bearer ${connection.token}")
+        }
+        try {
+            if (request.responseCode !in 200..299) return@withContext null
+            val maxBytes = 2 * 1024 * 1024
+            request.inputStream.use { input ->
+                val buffer = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val read = input.read(chunk)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) return@withContext null
+                    buffer.write(chunk, 0, read)
+                }
+                buffer.toByteArray()
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            request.disconnect()
+        }
     }
 
     suspend fun download(attachment: MemoAttachment, destination: File, thumbnail: Boolean = false) =
