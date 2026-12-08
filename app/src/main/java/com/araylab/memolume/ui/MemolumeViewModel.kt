@@ -21,6 +21,8 @@ import com.araylab.memolume.data.Failure
 import com.araylab.memolume.data.Memo
 import com.araylab.memolume.data.MemosApi
 import com.araylab.memolume.data.MemosException
+import com.araylab.memolume.data.PreferencesStore
+import com.araylab.memolume.data.QuickCreateAction
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -45,7 +47,16 @@ internal enum class Operation {
 
 internal enum class ThemePreference { SYSTEM, LIGHT, DARK }
 
-internal enum class QuickAction { NONE, IMAGE, AUDIO }
+internal enum class QuickAction { NONE, AUDIO, IMAGE, ATTACHMENT, LINK, MARKUP, LOCATION }
+
+internal fun QuickCreateAction.toQuickAction(): QuickAction = when (this) {
+    QuickCreateAction.AUDIO -> QuickAction.AUDIO
+    QuickCreateAction.IMAGE -> QuickAction.IMAGE
+    QuickCreateAction.ATTACHMENT -> QuickAction.ATTACHMENT
+    QuickCreateAction.LINK -> QuickAction.LINK
+    QuickCreateAction.MARKUP -> QuickAction.MARKUP
+    QuickCreateAction.LOCATION -> QuickAction.LOCATION
+}
 
 internal sealed interface NavDestination {
     data object Timeline : NavDestination
@@ -59,6 +70,7 @@ internal data class MemolumeState(
     val server: String? = null,
     val account: String? = null,
     val accountName: String? = null,
+    val accountAvatarUrl: String? = null,
     val memos: List<Memo> = emptyList(),
     val nextPageToken: String? = null,
     // Individually verified entries are visible but don't establish how far pagination has reached.
@@ -77,6 +89,7 @@ internal data class MemolumeState(
     val searchQuery: String = "",
     val viewingMemoName: String? = null,
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
+    val quickCreateActions: List<QuickCreateAction> = QuickCreateAction.defaultSelection,
     val operation: Operation? = null,
     val failedOperation: Operation? = null,
     val failure: Failure? = null,
@@ -104,12 +117,14 @@ internal data class MemolumeState(
     ): MemolumeState {
         val workspace = if (matchesConnection(server, account)) this else MemolumeState(
             themePreference = themePreference,
+            quickCreateActions = quickCreateActions,
             operation = operation,
         )
         val connected = workspace.copy(
             server = server,
             account = account.label,
             accountName = account.name,
+            accountAvatarUrl = account.avatarUrl.ifBlank { null },
             hasDraft = hasDraft,
         )
         return MemoFeedPagination.applyTimelinePage(connected, null, timeline)
@@ -469,13 +484,17 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
     private val app = application
     private val store = ConnectionStore(application)
     private val drafts = DraftStore(application)
+    private val preferences = PreferencesStore(application)
     private var autosave: Job? = null
     private var timelineReload: Job? = null
-    private val mutableState = MutableStateFlow(MemolumeState())
+    private val mutableState = MutableStateFlow(
+        MemolumeState(quickCreateActions = preferences.loadQuickCreateActions()),
+    )
     val state = mutableState.asStateFlow()
 
     private var api: MemosApi? = null
     private var account: Account? = null
+    private var avatarCache: Pair<String, android.graphics.Bitmap>? = null
 
     private val dateCoordinator = DateSelectionCoordinator(
         scope = viewModelScope,
@@ -497,9 +516,24 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             mutableState.value = mutableState.value.copy(
                 account = user.label,
                 accountName = user.name,
+                accountAvatarUrl = user.avatarUrl.ifBlank { null },
                 hasDraft = drafts.exists(connection.server, user),
             )
             readMemos()
+            // Refresh avatar/profile silently if cached account had no avatarUrl yet.
+            if (cachedAccount != null && cachedAccount.avatarUrl.isBlank()) {
+                runCatching { client.account() }.getOrNull()?.let { refreshed ->
+                    if (refreshed != user) {
+                        account = refreshed
+                        store.save(connection, refreshed)
+                        mutableState.value = mutableState.value.copy(
+                            account = refreshed.label,
+                            accountName = refreshed.name,
+                            accountAvatarUrl = refreshed.avatarUrl.ifBlank { null },
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -651,6 +685,30 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
         mutableState.value = mutableState.value.copy(themePreference = preference)
     }
 
+    fun toggleQuickCreateAction(action: QuickCreateAction) {
+        val updated = QuickCreateAction.toggle(mutableState.value.quickCreateActions, action)
+        if (updated == mutableState.value.quickCreateActions) return
+        preferences.saveQuickCreateActions(updated)
+        mutableState.value = mutableState.value.copy(quickCreateActions = updated)
+    }
+
+    suspend fun accountAvatar(avatarUrl: String): android.graphics.Bitmap? = withContext(Dispatchers.IO) {
+        val url = avatarUrl.trim()
+        if (url.isEmpty()) return@withContext null
+        avatarCache?.takeIf { it.first == url }?.second?.let { return@withContext it }
+        val client = api ?: return@withContext null
+        val bytes = client.downloadAvatar(url) ?: return@withContext null
+        runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 256) sample *= 2
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+        }.getOrNull()?.also { bmp ->
+            avatarCache = url to bmp
+        }
+    }
+
     fun togglePin(memo: Memo) = perform(Operation.UpdateMemoMeta) {
         val client = api ?: return@perform
         val updated = client.updateMemoState(memo.name, pinned = !memo.pinned)
@@ -705,7 +763,11 @@ internal class MemolumeViewModel(application: Application) : AndroidViewModel(ap
             store.clear()
             api = null
             account = null
-            mutableState.value = MemolumeState(themePreference = mutableState.value.themePreference)
+            avatarCache = null
+            mutableState.value = MemolumeState(
+                themePreference = mutableState.value.themePreference,
+                quickCreateActions = mutableState.value.quickCreateActions,
+            )
         }
     }
 

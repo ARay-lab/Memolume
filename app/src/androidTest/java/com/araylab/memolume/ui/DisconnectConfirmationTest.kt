@@ -8,7 +8,9 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.araylab.memolume.R
@@ -21,21 +23,38 @@ class DisconnectConfirmationTest {
     val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test
-    fun sidebarConnectionRequiresConfirmation() {
+    fun sidebarAvatarAccountScreenDisconnectRequiresConfirmation() {
+        var openedAccount = false
         assertDisconnectRequiresConfirmation {
-            openDrawer()
-            compose.onNodeWithText(text(R.string.connection)).performClick()
-            clickDisconnectInDialog()
+            if (!openedAccount) {
+                openDrawer()
+                compose.onNodeWithTag(SIDEBAR_AVATAR_TAG).performClick()
+                compose.onNodeWithText(text(R.string.memos_connection)).assertIsDisplayed()
+                compose.onNodeWithText(text(R.string.edit_connection)).assertIsDisplayed()
+                openedAccount = true
+            }
+            compose.onNodeWithText(text(R.string.disconnect)).performClick()
         }
     }
 
     @Test
-    fun sidebarAccountRequiresConfirmation() {
-        assertDisconnectRequiresConfirmation {
-            openDrawer()
-            compose.onNodeWithText("Test account").performClick()
-            clickDisconnectInDialog()
+    fun sidebarSettingsOpensAppSettingsWithoutDisconnect() {
+        val state = mutableStateOf(
+            MemolumeState(server = "https://memos.example.com", account = "Test account"),
+        )
+        compose.setContent {
+            MemolumeTheme {
+                MemolumeScreenContent(state.value, MemolumeActions())
+            }
         }
+
+        openDrawer()
+        compose.onNodeWithTag(SIDEBAR_SETTINGS_TAG).performClick()
+        compose.waitForIdle()
+
+        compose.onNodeWithText(text(R.string.client_settings)).assertIsDisplayed()
+        assertEquals(0, compose.onAllNodesWithText(text(R.string.memos_connection)).fetchSemanticsNodes().size)
+        assertEquals(0, compose.onAllNodesWithText(text(R.string.disconnect)).fetchSemanticsNodes().size)
     }
 
     private fun assertDisconnectRequiresConfirmation(openConfirmation: () -> Unit) {

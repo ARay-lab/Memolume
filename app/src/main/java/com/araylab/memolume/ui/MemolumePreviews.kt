@@ -11,6 +11,7 @@ import com.araylab.memolume.data.DraftAttachment
 import com.araylab.memolume.data.Memo
 import com.araylab.memolume.data.MemoLocation
 import com.araylab.memolume.data.MemoVisibility
+import com.araylab.memolume.data.QuickCreateAction
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 
@@ -65,6 +66,18 @@ private fun sampleMemos(): List<Memo> {
             creator = "users/1",
             creatorLabel = "ARay",
             tags = listOf("设计"),
+        ),
+        Memo(
+            name = "memos/m5",
+            content = "# 魔方复原公式（层先法）\n\n## 1. 黄心白色十字\n\n## 2. 做成白心白色十字\n\n对齐固定中点与最下层中点一致，翻转向下 90°，此时白色为底色，置于最下层。\n\n## 3. 复原第一层角块\n\n把白色角块转到目标位置正上方，使用上勾下回公式直到归位。\n\n#笔记",
+            createdAt = now.minus(5, ChronoUnit.DAYS),
+            visibility = MemoVisibility.PRIVATE,
+            attachments = emptyList(),
+            location = null,
+            linkedMemos = emptyList(),
+            creator = "users/1",
+            creatorLabel = "ARay",
+            tags = listOf("笔记"),
         ),
     )
 }
@@ -189,5 +202,59 @@ internal fun MemoDetailPreview() {
     )
     MemolumeTheme(ThemePreference.LIGHT) {
         MemolumeScreenContent(state, MemolumeActions())
+    }
+}
+
+@Preview(name = "Quick Capture Radial Light", showBackground = true, widthDp = 390, heightDp = 844)
+@Composable
+internal fun QuickCaptureRadialLightPreview() {
+    val state = MemolumeState(
+        server = "https://memos.example.com",
+        account = "ARay",
+        accountName = "users/1",
+        memos = sampleMemos(),
+        themePreference = ThemePreference.LIGHT,
+    )
+    MemolumeTheme(ThemePreference.LIGHT) {
+        Box(Modifier.fillMaxSize()) {
+            MemolumeScreenContent(state, MemolumeActions())
+            QuickCaptureFabOverlay(
+                actions = QuickCreateAction.defaultSelection,
+                hasDraft = false,
+                enabled = true,
+                palette = LocalMemolumePalette.current,
+                onOpenEditor = {},
+                onSelectQuickAction = {},
+                initialMenuOpen = true,
+                initialHoveredAction = QuickCreateAction.IMAGE,
+            )
+        }
+    }
+}
+
+@Preview(name = "Quick Capture Radial Dark", showBackground = true, widthDp = 390, heightDp = 844)
+@Composable
+internal fun QuickCaptureRadialDarkPreview() {
+    val state = MemolumeState(
+        server = "https://memos.example.com",
+        account = "ARay",
+        accountName = "users/1",
+        memos = sampleMemos(),
+        themePreference = ThemePreference.DARK,
+    )
+    MemolumeTheme(ThemePreference.DARK) {
+        Box(Modifier.fillMaxSize()) {
+            MemolumeScreenContent(state, MemolumeActions())
+            QuickCaptureFabOverlay(
+                actions = QuickCreateAction.defaultSelection,
+                hasDraft = false,
+                enabled = true,
+                palette = LocalMemolumePalette.current,
+                onOpenEditor = {},
+                onSelectQuickAction = {},
+                initialMenuOpen = true,
+                initialHoveredAction = QuickCreateAction.IMAGE,
+            )
+        }
     }
 }

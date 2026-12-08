@@ -34,7 +34,9 @@ internal class ConnectionStore(context: Context) {
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, encrypted, 0, ivSize))
         val decoded = JSONObject(cipher.doFinal(encrypted, ivSize, encrypted.size - ivSize).decodeToString())
         val connection = MemosApi.connection(decoded.getString("server"), decoded.getString("token"))
-        val account = decoded.optJSONObject("account")?.let { Account(it.getString("name"), it.getString("label")) }
+        val account = decoded.optJSONObject("account")?.let {
+            Account(it.getString("name"), it.getString("label"), it.optString("avatarUrl", ""))
+        }
         SavedConnection(connection, account)
     }
 
@@ -45,7 +47,13 @@ internal class ConnectionStore(context: Context) {
         val json = JSONObject()
             .put("server", connection.server)
             .put("token", connection.token)
-            .put("account", JSONObject().put("name", account.name).put("label", account.label))
+            .put(
+                "account",
+                JSONObject()
+                    .put("name", account.name)
+                    .put("label", account.label)
+                    .put("avatarUrl", account.avatarUrl),
+            )
         val encrypted = cipher.doFinal(json.toString().encodeToByteArray())
         val stream = file.startWrite()
         try {
