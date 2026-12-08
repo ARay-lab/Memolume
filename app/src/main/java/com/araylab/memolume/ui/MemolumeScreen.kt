@@ -33,7 +33,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,11 +74,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
@@ -738,6 +747,32 @@ private fun MainWorkspace(
     }
 }
 
+private fun Modifier.fadeUnderHeader(
+    canScrollBackward: () -> Boolean,
+    firstItemIndex: () -> Int,
+    firstItemOffset: () -> Int,
+): Modifier = graphicsLayer {
+    // Keep the mask in the list layer so it reveals the existing screen background.
+    compositingStrategy = if (canScrollBackward()) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+}.drawWithCache {
+    val fadeHeight = 24.dp.toPx().coerceAtMost(size.height)
+    val mask = Brush.verticalGradient(listOf(Color.Black, Color.Transparent), endY = fadeHeight)
+    onDrawWithContent {
+        drawContent()
+        if (canScrollBackward() && fadeHeight > 0f) {
+            // Grow the fade as the first item approaches the edge, keeping it clear at rest.
+            val fraction = if (firstItemIndex() == 0) {
+                (firstItemOffset() / fadeHeight).coerceAtMost(1f)
+            } else {
+                1f
+            }
+            scale(scaleX = 1f, scaleY = fraction, pivot = Offset.Zero) {
+                drawRect(mask, size = Size(size.width, fadeHeight), blendMode = BlendMode.DstOut)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MemoFeedList(
@@ -772,6 +807,7 @@ private fun MemoFeedList(
     }
 
     val showLoadMore = MemoFeedPagination.shouldShowLoadMore(state)
+    val listState = rememberLazyListState()
 
     PullToRefreshBox(
         isRefreshing = refreshing,
@@ -779,7 +815,12 @@ private fun MemoFeedList(
         modifier = modifier.fillMaxWidth(),
     ) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            modifier = Modifier.fillMaxSize().fadeUnderHeader(
+                canScrollBackward = { listState.canScrollBackward },
+                firstItemIndex = { listState.firstVisibleItemIndex },
+                firstItemOffset = { listState.firstVisibleItemScrollOffset },
+            ),
             contentPadding = PaddingValues(
                 start = 16.dp, end = 16.dp, top = 4.dp, bottom = if (isArchived) 24.dp else 104.dp,
             ),
@@ -1303,6 +1344,7 @@ private fun ResourcesGallery(
     val refreshing = state.operation == Operation.LoadAttachments
     val refreshFailed = state.failedOperation == Operation.LoadAttachments
     val moreFailed = state.failedOperation == Operation.MoreAttachments
+    val gridState = rememberLazyGridState()
 
     PullToRefreshBox(
         isRefreshing = refreshing,
@@ -1311,7 +1353,12 @@ private fun ResourcesGallery(
     ) {
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
-            modifier = Modifier.fillMaxSize(),
+            state = gridState,
+            modifier = Modifier.fillMaxSize().fadeUnderHeader(
+                canScrollBackward = { gridState.canScrollBackward },
+                firstItemIndex = { gridState.firstVisibleItemIndex },
+                firstItemOffset = { gridState.firstVisibleItemScrollOffset },
+            ),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
